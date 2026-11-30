@@ -601,11 +601,21 @@ async function renderResultados() {
   const ds = diasEntre(c.desde, c.hasta);
   const personas = {};
   aps.forEach(a => {
-    const p = personas[a.cliente_tel] || (personas[a.cliente_tel] = { tel: a.cliente_tel, nombre: a.cliente_nombre, pdv: a.pdv_nombre, n: 0 });
+    const p = personas[a.cliente_tel] || (personas[a.cliente_tel] = { tel: a.cliente_tel, nombre: a.cliente_nombre, pdv: a.pdv_nombre, n: 0, canj: 0, primera: '', ultima: '' });
     p.n++; if (a.cliente_nombre) p.nombre = a.cliente_nombre; if (a.pdv_nombre) p.pdv = a.pdv_nombre;
+    if (a.fecha) { if (!p.primera || a.fecha < p.primera) p.primera = a.fecha; if (!p.ultima || a.fecha > p.ultima) p.ultima = a.fecha; }
   });
   const lista = Object.values(personas);
   const usados = vs.filter(v => v.usado);
+  // Canjes por persona (vía el código de cada apertura)
+  const codUsado = new Set(usados.map(v => v.codigo));
+  aps.forEach(a => { if (a.voucher_codigo && codUsado.has(a.voucher_codigo) && personas[a.cliente_tel]) personas[a.cliente_tel].canj++; });
+  // Hoy
+  const hoy = fechaHoyAR();
+  const abiertasHoy = aps.filter(a => a.fecha === hoy).length;
+  const nuevosHoy = lista.filter(p => p.primera === hoy).length;
+  // Todos los participantes: los que abrieron más recientemente primero
+  const todos = lista.slice().sort((a, b) => String(b.ultima).localeCompare(String(a.ultima)) || b.n - a.n || String(a.nombre).localeCompare(String(b.nombre)));
   const minimo = Math.min(c.sorteo_minimo || ds.length, ds.length);
   const enSorteo = lista.filter(p => p.n >= minimo).sort((a, b) => String(a.nombre).localeCompare(String(b.nombre)));
 
@@ -622,6 +632,8 @@ async function renderResultados() {
       <div class="stat"><div class="v">${aps.length}</div><div class="l">Puertas abiertas</div></div>
       <div class="stat"><div class="v">${aps.filter(a => a.voucher_codigo).length}</div><div class="l">Códigos entregados</div></div>
       <div class="stat"><div class="v">${usados.length}</div><div class="l">Códigos canjeados</div></div>
+      <div class="stat"><div class="v">${abiertasHoy}</div><div class="l">Abiertas hoy</div></div>
+      <div class="stat"><div class="v">${nuevosHoy}</div><div class="l">Nuevos hoy</div></div>
       ${c.sorteo_texto ? `<div class="stat"><div class="v">${enSorteo.length}</div><div class="l">En el sorteo</div></div>` : ''}
     </div>
     <h3 class="sec">Por día (abiertas · canjeadas)</h3>
@@ -639,9 +651,34 @@ async function renderResultados() {
       ${enSorteo.length ? `<div class="tabla-scroll"><table><thead><tr><th>Nombre</th><th>Celular</th><th>Sucursal</th><th>Puertas</th></tr></thead><tbody>
         ${enSorteo.map(p => `<tr><td>${esc(p.nombre || '—')}</td><td style="font-family:var(--mono)">${esc(p.tel)}</td><td>${esc(p.pdv || '')}</td><td>${p.n}</td></tr>`).join('')}
       </tbody></table></div>` : '<div class="ayuda">Todavía nadie llegó a las puertas necesarias.</div>'}` : ''}
+    <h3 class="sec">👥 Todos los participantes (${todos.length})</h3>
+    ${todos.length ? `
+      <div class="acciones" style="margin:0 0 10px;align-items:center">
+        <input class="inp" id="r-buscar" type="search" placeholder="Buscar por nombre, celular o sucursal" style="max-width:320px">
+        <button class="btn" id="r-copiar-todos">📋 Copiar lista</button>
+        <span class="ayuda" id="r-cuenta" style="margin:0"></span>
+      </div>
+      <div class="tabla-scroll"><table><thead><tr><th>Nombre</th><th>Celular</th><th>Sucursal</th><th>Puertas</th><th>Canjeó</th><th>Primera</th><th>Última</th><th></th></tr></thead><tbody id="r-todos">
+        ${todos.map(p => `<tr data-tel="${esc(p.tel)}" data-q="${esc([p.nombre, p.tel, p.pdv].join(' ').toLowerCase())}" class="${p.ultima === hoy ? 'hoy' : ''}">
+          <td>${esc(p.nombre || '—')}</td><td style="font-family:var(--mono)">${esc(p.tel)}</td><td>${esc(p.pdv || '')}</td>
+          <td>${p.n}</td><td>${p.canj}</td><td class="f">${p.primera ? fCorta(p.primera) : ''}</td><td class="f">${p.ultima ? fCorta(p.ultima) : ''}</td>
+          <td><a class="btn btn-sm" target="_blank" href="https://wa.me/549${esc(p.tel)}" title="Abrir WhatsApp">💬</a></td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="ayuda">Resaltados: abrieron una puerta hoy.</div>` : '<div class="ayuda">Todavía no hay participantes.</div>'}
     <div class="acciones"><button class="btn" id="r-refrescar">🔄 Actualizar</button></div>`;
 
   $('r-refrescar').onclick = renderResultados;
+  if ($('r-buscar')) {
+    const filas = [...$('r-todos').querySelectorAll('tr')];
+    const contar = () => { const n = filas.filter(tr => tr.style.display !== 'none').length; $('r-cuenta').textContent = n === filas.length ? '' : `Mostrando ${n} de ${filas.length}`; };
+    $('r-buscar').oninput = () => { const q = $('r-buscar').value.trim().toLowerCase(); filas.forEach(tr => { tr.style.display = !q || tr.dataset.q.includes(q) ? '' : 'none'; }); contar(); };
+    $('r-copiar-todos').onclick = () => {
+      const visibles = new Set(filas.filter(tr => tr.style.display !== 'none').map(tr => tr.dataset.tel));
+      const txt = ['Nombre\tCelular\tSucursal\tPuertas\tCanjeó\tPrimera\tÚltima']
+        .concat(todos.filter(p => visibles.has(String(p.tel))).map(p => [p.nombre || '', p.tel, p.pdv || '', p.n, p.canj, p.primera, p.ultima].join('\t'))).join('\n');
+      navigator.clipboard.writeText(txt).then(() => toast(`Lista copiada (${visibles.size})`, 'success'));
+    };
+  }
   if ($('r-sortear')) $('r-sortear').onclick = () => {
     if (S.ganador && !confirm('Ya hay un ganador sorteado. ¿Sortear de nuevo?')) return;
     S.ganador = enSorteo[Math.floor(Math.random() * enSorteo.length)];
