@@ -729,6 +729,9 @@
           </div>
         </div>
 
+        <!-- Campaña activa: pauta del día para el mostrador (lo llena cargarBannerCampania) -->
+        <div id="ventas-campania-banner" style="display:none;margin-bottom:14px;"></div>
+
         <!-- Datos del cliente -->
         <div id="ventas-cliente-section" style="background:var(--surface);border:2px solid rgba(139,180,248,.4);border-radius:12px;padding:14px 18px;margin-bottom:14px;">
           <div style="font-size:15px;font-weight:900;color:#8ab4f8;text-transform:uppercase;letter-spacing:.08em;margin-bottom:12px;">👤 Datos del cliente</div>
@@ -9152,6 +9155,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     try { encargosAvisarEntrada(); } catch(e) {}
     try { actualizarBadgeDescuento(); } catch(e) {}
     try { poOpRecordatorio(); } catch(e) {}
+    try { cargarBannerCampania(); } catch(e) {}
     const [prods, saved] = await Promise.all([
       getProd(),
       sbApi(`lista_datos?empresa_id=eq.${empresaActual}&select=prod_id,datos`) || []
@@ -10469,7 +10473,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     }
     if (montoFijo > 0) promoInfo += '<div style="font-size:11px;color:var(--accent);margin-top:3px;font-family:var(--mono);">Descuento $'+montoFijo.toLocaleString('es-AR',{minimumFractionDigits:2})+' aplicado</div>';
 
-    const quitarBtn = descPct > 0 ? '<button onclick="quitarVoucher()" style="background:none;border:1px solid #ff5a5a;border-radius:6px;padding:6px 8px;font-size:11px;color:#ff5a5a;cursor:pointer;">x</button>' : '';
+    const quitarBtn = (descPct > 0 || montoFijo > 0 || window._ventasVoucherCodigo) ? '<button onclick="quitarVoucher()" style="background:none;border:1px solid #ff5a5a;border-radius:6px;padding:6px 8px;font-size:11px;color:#ff5a5a;cursor:pointer;">x</button>' : '';
 
     resHtml += '<div style="padding:8px 14px;border-top:1px solid var(--border);">'+
       '<div style="display:flex;gap:6px;align-items:center;">'+
@@ -13165,6 +13169,62 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       : d.tipo_promo === 'segunda' ? '2da unidad -' + d.promo_pct_segunda + '%' : '';
   }
 
+  // ── CAMPAÑA ACTIVA: banner con la pauta del día en Ventas ──────────
+  // Lee la campaña publicada en curso (promo_campanias) y la puerta de hoy (promo_premios).
+  // Las reglas son fijas; el detalle sale de lo cargado en la puerta. No escribe nada en la base.
+  const CAMP_REGLAS = ['Pedile el código al cliente y cargalo en <b>Código voucher</b>', 'Vale <b>solo hoy</b>', 'Solo retirando en sucursal', '<b>No acumulable</b> con otros descuentos', 'Un código por cliente, se usa una vez'];
+  let _campBannerTimer = null;
+  function _fmtDM(iso) { const m = String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? m[3] + '/' + m[2] : (iso || ''); }
+  function _escC(x) { return String(x ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  function textoPuertaCampania(p) {
+    if (!p) return '';
+    if (p.tipo === 'pct') return (parseFloat(p.pct)||0) + '% en toda la compra';
+    if (p.tipo === 'monto') return '$' + (parseFloat(p.monto_fijo)||0).toLocaleString('es-AR') + ' de descuento en toda la compra';
+    if (p.tipo === 'producto') {
+      const d = voucherPromoADesc({ promo: p.promo, codigo: '' });
+      return d ? textoPromoVoucher(d) + ' en ' + d.textoAlcance : 'Promo en producto';
+    }
+    return '';
+  }
+  async function cargarBannerCampania() {
+    const box = document.getElementById('ventas-campania-banner');
+    if (!box) return;
+    if (!_campBannerTimer) _campBannerTimer = setInterval(() => { try { cargarBannerCampania(); } catch(e) {} }, 15 * 60 * 1000);
+    let camp = null, puerta = null;
+    try {
+      const hoy = fechaHoyAR();
+      const cs = await sbApi(`promo_campanias?empresa_id=eq.${empresaActual}&activa=eq.true&desde=lte.${hoy}&hasta=gte.${hoy}&select=id,nombre&order=desde.desc`) || [];
+      camp = cs[0] || null;
+      if (camp) {
+        const ps = await sbApi(`promo_premios?campania_id=eq.${camp.id}&fecha=eq.${hoy}&select=*`) || [];
+        puerta = ps[0] || null;
+      }
+    } catch(e) { console.warn('Banner campaña:', e); }
+    if (!camp) { box.style.display = 'none'; box.innerHTML = ''; return; }
+    const conCodigo = puerta && ['pct','monto','producto'].includes(puerta.tipo);
+    const titulo = puerta ? ((puerta.emoji ? puerta.emoji + ' ' : '') + (puerta.titulo || '')) : '';
+    const detalle = conCodigo ? textoPuertaCampania(puerta) : '';
+    let linea;
+    if (!puerta) linea = 'Hoy no hay puerta cargada';
+    else if (!conCodigo) linea = 'HOY: ' + _escC(titulo) + ' — sin descuento (no hay código para cargar)';
+    else linea = 'HOY: ' + _escC(titulo) + (detalle ? ' — <b>' + _escC(detalle) + '</b>' : '');
+    let mini = false;
+    try { mini = localStorage.getItem('ma_camp_banner_min') === '1'; } catch(e) {}
+    box.innerHTML = `<div onclick="toggleBannerCampania()" title="Tocá para ${mini ? 'ver las reglas' : 'achicar'}" style="cursor:pointer;background:rgba(255,180,50,.12);border:2px solid #ffb432;border-radius:12px;padding:${mini ? '8px 14px' : '12px 16px'};">
+      <div style="font-size:${mini ? '14px' : '17px'};font-weight:800;color:#ffb432;">🎯 ${_escC(camp.nombre)} · ${linea} <span style="font-size:11px;opacity:.7;font-weight:600;">${mini ? '▼' : '▲'}</span></div>
+      ${!mini && conCodigo ? `<div style="font-size:13px;color:var(--text);margin-top:6px;line-height:1.6;">${CAMP_REGLAS.map(r => '• ' + r).join('&nbsp;&nbsp; ')}</div>` : ''}
+    </div>`;
+    box.style.display = '';
+  }
+  function toggleBannerCampania() {
+    try { localStorage.setItem('ma_camp_banner_min', localStorage.getItem('ma_camp_banner_min') === '1' ? '0' : '1'); } catch(e) {}
+    cargarBannerCampania();
+  }
+  window.cargarBannerCampania = cargarBannerCampania;
+  window.toggleBannerCampania = toggleBannerCampania;
+  // Voucher generado por una campaña (promo_abrir): código PREFIJO+DD-XXXX y descripción "Campaña DD/MM: puerta — válido solo retiro..."
+  function esVoucherCampania(v) { return !!v && /^[A-Z0-9]+\d{2}-[A-Z0-9]{4}$/.test(String(v.codigo||'')) && /retiro/i.test(v.descripcion||''); }
+
   async function aplicarVoucher() {
     const codigo = document.getElementById('ventas-voucher-input')?.value?.trim()?.toUpperCase();
     if (!codigo) { toast('Ingresá un código','error'); return; }
@@ -13174,8 +13234,11 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       const found = await sbApi(`vouchers?empresa_id=eq.${empresaActual}&codigo=eq.${codigo}&select=*&limit=1`);
       if (!found?.length) { toast('❌ Código no válido','error'); return; }
       const v = found[0];
-      if (v.usado) { toast('❌ Este voucher ya fue utilizado','error'); return; }
-      if (v.vence && v.vence < hoy) { toast(`❌ Voucher vencido el ${v.vence}`,'error'); return; }
+      const esCamp = esVoucherCampania(v);
+      if (v.usado) { toast(`❌ Este código ya se usó${v.usado_fecha ? ' el ' + _fmtDM(v.usado_fecha) : ''}${v.usado_pdv ? ' en ' + v.usado_pdv : ''}`,'error'); return; }
+      if (v.vence && v.vence < hoy) {
+        toast(esCamp ? `❌ Este código era del ${_fmtDM(v.vence)} y valía solo ese día` : `❌ Voucher vencido el ${_fmtDM(v.vence)}`,'error'); return;
+      }
       let promoProd = null;
       if (v.tipo === 'producto') {
         promoProd = voucherPromoADesc(v);
@@ -13193,7 +13256,7 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       window._ventasVoucherData = v;
       window._ventasVoucherCodigo = codigo;
       window._ventasVoucherPromo = promoProd;
-      const extra = (v.cliente_nombre ? ' para ' + v.cliente_nombre : '') + (habiaAuto ? ' (reemplaza el descuento automático)' : '');
+      const extra = (esCamp ? ' · 🎯 ' + String(v.descripcion||'').split(' — ')[0] : '') + (v.cliente_nombre ? (esCamp ? ' · cliente ' : ' para ') + v.cliente_nombre : '') + (habiaAuto ? ' (reemplaza el descuento automático)' : '');
       if (promoProd) {
         window._ventasDescuento = 0;
         window._ventasMontoFijo = 0;
