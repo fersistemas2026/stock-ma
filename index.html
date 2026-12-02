@@ -9793,6 +9793,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     // Motivo del descuento aplicado (si lo hay), para identificarlo luego en monitor/auditoría/informes
     const descMotivo = window._ventasVoucherCodigo ? `Voucher ${window._ventasVoucherCodigo}`
       : window._ventasDescuentoAutoNombre ? window._ventasDescuentoAutoNombre
+      : window._ventasPromoLocalUsada ? window._ventasPromoLocalUsada
       : (window._ventasDescuento > 0 || window._ventasMontoFijo > 0) ? 'Descuento cliente'
       : null;
 
@@ -9800,7 +9801,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
       const precioLista = parsePrecioAR(item.precio||0);
       const totalBase = _ventasItems.reduce((s,it)=>s+parsePrecioAR(it.precio||0)*it.cant,0);
       let precioFinal = precioLista;
-      const promoItem = ((window._ventasDescuentoAutoActivo || window._ventasVoucherPromo) && window._ventasPromosCalc && window._ventasPromosCalc[idx])
+      const promoItem = ((window._ventasDescuentoAutoActivo || window._ventasVoucherPromo || window._ventasPromoLocalUsada) && window._ventasPromosCalc && window._ventasPromosCalc[idx])
         ? window._ventasPromosCalc[idx] : null;
       if (promoItem && item.cant > 0) {
         precioFinal = promoItem.subtotal / item.cant;
@@ -10252,8 +10253,11 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     }
 
     // No acumulable: si hay voucher, vale solo el voucher (por producto → regla propia; a toda la compra → sin promo por ítem)
-    const descData = window._ventasVoucherCodigo ? (window._ventasVoucherPromo || null)
+    // Prioridad (nunca se suman): voucher > promo propia del cliente > promo del local (para todos)
+    let descData = window._ventasVoucherCodigo ? (window._ventasVoucherPromo || null)
       : (window._ventasDescuentoAutoActivo ? window._ventasDescuentoAutoData : null);
+    const _promoLocal = (!window._ventasVoucherCodigo && !window._ventasDescuentoAutoActivo) ? promoLocalVigente() : null;
+    if (_promoLocal) descData = _promoLocal;  // si al final no regala nada, se descarta más abajo
     const tipoPromo = descData ? (descData.tipo_promo||'pct') : null;
 
     // ── Helpers por tipo de promo ──────────────────────────────────
@@ -10272,17 +10276,26 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     // Calcula el precio final de un item segun el tipo de promo
     let _segundaYaUsada = false;
 
-    // Pre-calcular totales por producto para modo contar_por='producto'
+    // Modo contar_por='producto': se juntan todas las unidades del mismo producto (todos los gustos)
+    // y se bonifican SIEMPRE las más baratas, sin importar el orden de carga.
     const _cantPorProd = {};
+    const _bonifPorIdx = {};
     if (descData && descData.tipo_promo === 'regalo' && descData.contar_por === 'producto') {
-      _ventasItems.forEach(function(it) {
+      const cC = parseInt(descData.promo_cant_compra)||0, cR = parseInt(descData.promo_cant_regalo)||0;
+      const unidades = {};  // prodId → [{idx, precio}] una entrada por unidad
+      _ventasItems.forEach(function(it, idx) {
         if (!itemAplicaDesc(it)) return;
         const key = String(it.prodId);
         _cantPorProd[key] = (_cantPorProd[key]||0) + it.cant;
+        const pu = ventasParsePrecio(it.precio);
+        for (let u = 0; u < it.cant; u++) (unidades[key] = unidades[key] || []).push({ idx: idx, precio: pu });
+      });
+      if (cC && cR) Object.keys(unidades).forEach(function(key) {
+        const lista = unidades[key].sort(function(a, b) { return a.precio - b.precio || a.idx - b.idx; });
+        const nBonif = Math.floor(lista.length / (cC + cR)) * cR;
+        for (let k = 0; k < nBonif; k++) _bonifPorIdx[lista[k].idx] = (_bonifPorIdx[lista[k].idx]||0) + 1;
       });
     }
-    // Para distribuir bonificacion por producto: rastrear cuanto ya se bonificó
-    const _bonifUsadaPorProd = {};
     // $ fijo sobre un producto (voucher de campaña): se reparte entre los renglones que aplican
     let _totalAplicaMonto = 0;
     if (descData && descData.tipo_promo === 'monto') {
@@ -10298,7 +10311,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
       return c;
     }
 
-    function calcItemPromo(item) {
+    function calcItemPromo(item, idx) {
       const base = ventasParsePrecio(item.precio);
       const subtotalBase = base * item.cant;
       if (!descData || !itemAplicaDesc(item)) return { subtotal: subtotalBase, badge: '', ahorro: 0 };
@@ -10316,18 +10329,11 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
         const totalGrupo = cantCompra + cantRegalo;
 
         if (descData.contar_por === 'producto') {
-          // Modo por producto: contar todas las unidades del mismo producto juntas
+          // Modo por producto: las bonificadas ya se repartieron arriba (las más baratas)
           const key = String(item.prodId);
           const cantTotalProd = _cantPorProd[key] || 0;
-          const bonifUsada = _bonifUsadaPorProd[key] || 0;
-          // cuantas bonificaciones le corresponden a este producto en total
-          const grupos = Math.floor(cantTotalProd / totalGrupo);
-          const totalBonifProd = grupos * cantRegalo;
-          const bonifDisponible = totalBonifProd - bonifUsada;
-          if (bonifDisponible <= 0) return { subtotal: subtotalBase, badge: '', ahorro: 0 };
-          // Bonificar la cantidad de este item (hasta lo disponible)
-          const bonifEsteItem = Math.min(item.cant, bonifDisponible);
-          _bonifUsadaPorProd[key] = bonifUsada + bonifEsteItem;
+          const bonifEsteItem = Math.min(item.cant, _bonifPorIdx[idx] || 0);
+          if (bonifEsteItem <= 0) return { subtotal: subtotalBase, badge: '', ahorro: 0 };
           const pagadas = item.cant - bonifEsteItem;
           const sub = base * pagadas;
           const badge = descData.nombre+' ('+bonifEsteItem+' bonif. de '+cantTotalProd+' del producto)';
@@ -10393,7 +10399,13 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
 
     // ── Render filas ───────────────────────────────────────────────
     // Pre-calcular promos UNA SOLA VEZ para evitar recalcular con flags ya consumidos
-    const _promosCalc = _ventasItems.map(function(item) { return calcItemPromo(item); });
+    let _promosCalc = _ventasItems.map(function(item, idx) { return calcItemPromo(item, idx); });
+    // Promo del local que no regala nada en este ticket (ej. 3 cajas en un 5x4): como si no existiera
+    if (_promoLocal && descData === _promoLocal && !_promosCalc.some(function(p) { return p.ahorro > 0.001; })) {
+      descData = null;
+      _promosCalc = _ventasItems.map(function(item) { const s = ventasParsePrecio(item.precio) * item.cant; return { subtotal: s, badge: '', ahorro: 0 }; });
+    }
+    window._ventasPromoLocalUsada = (_promoLocal && descData === _promoLocal) ? _promoLocal.nombre : '';
     window._ventasPromosCalc = _promosCalc; // expuesto para usar el detalle de descuento por ítem al guardar
 
     tbody.innerHTML = _ventasItems.map(function(item, i) {
@@ -10505,6 +10517,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     window._ventasDescuentoAutoActivo = false;
     window._ventasDescuentoAutoNombre = '';
     window._ventasDescuentoAutoData = null;
+    window._ventasPromoLocalUsada = '';
     window._ventasVoucherCodigo = '';
     window._ventasMontoFijo = 0;
     window._ventasVoucherData = null;
@@ -17058,7 +17071,9 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
   }
 
   // Calcula si hoy aplica algún descuento activo y devuelve el objeto completo o null
-  async function calcularDescuentoClienteHoy() {
+  // Promo automática que aplica hoy. paraTodos=false → promos de clientes registrados;
+  // paraTodos=true → promos del local (se aplican sin teléfono a todos los del mostrador).
+  async function promoAutoHoy(paraTodos) {
     const descuentos = await getDescuentosAuto();
     if (!descuentos.length) return null;
     const hoy = fechaHoyAR(); // 'YYYY-MM-DD'
@@ -17067,6 +17082,7 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
     const diaMes = fecha.getDate();   // 1-31
 
     for (const d of descuentos) {
+      if (!!d.para_todos !== !!paraTodos) continue;
       let aplica = false;
       if (d.tipo === 'dia_semana') aplica = parseInt(d.valor) === diaSemana;
       else if (d.tipo === 'dia_mes') aplica = parseInt(d.valor) === diaMes;
@@ -17078,11 +17094,32 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
         }
         return { id: d.id, nombre: d.nombre, pct: parseFloat(d.pct)||0, tipo_aplicacion: d.tipo_aplicacion||'todo', reglas,
                  tipo_promo: d.tipo_promo||'pct', promo_cant_compra: d.promo_cant_compra||0, promo_cant_regalo: d.promo_cant_regalo||0,
-                 promo_pct_segunda: d.promo_pct_segunda||0, metodo_pago: d.metodo_pago||'ambas', contar_por: d.contar_por||'item' };
+                 promo_pct_segunda: d.promo_pct_segunda||0, metodo_pago: d.metodo_pago||'ambas', contar_por: d.contar_por||'item',
+                 para_todos: !!d.para_todos };
       }
     }
     return null;
   }
+  async function calcularDescuentoClienteHoy() { return promoAutoHoy(false); }
+
+  // Promo del local (para todos en el mostrador): se busca sola y se refresca cada 5 min o al cambiar el día
+  window._ventasPromoLocal = null;
+  let _promoLocalFecha = '', _promoLocalTs = 0, _promoLocalCargando = false;
+  async function refrescarPromoLocal() {
+    if (_promoLocalCargando) return;
+    _promoLocalCargando = true;
+    try {
+      const antes = JSON.stringify(window._ventasPromoLocal);
+      window._ventasPromoLocal = await promoAutoHoy(true);
+      _promoLocalFecha = fechaHoyAR(); _promoLocalTs = Date.now();
+      if (JSON.stringify(window._ventasPromoLocal) !== antes && typeof ventasRenderTabla === 'function' && document.getElementById('ventas-tbody')) ventasRenderTabla();
+    } catch(e) {} finally { _promoLocalCargando = false; }
+  }
+  function promoLocalVigente() {
+    if (_promoLocalFecha !== fechaHoyAR() || Date.now() - _promoLocalTs > 300000) refrescarPromoLocal();
+    return _promoLocalFecha === fechaHoyAR() ? window._ventasPromoLocal : null;
+  }
+  window.refrescarPromoLocal = refrescarPromoLocal;
 
   // Panel de administración de descuentos automáticos
   async function loadInformesClientesDia(desde, hasta) {
@@ -18914,11 +18951,11 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       }
 
       return `<tr style="border-top:1px solid var(--border);">
-        <td style="padding:11px 14px;font-size:14px;font-weight:700;color:var(--accent);">🏷️ ${d.nombre}</td>
+        <td style="padding:11px 14px;font-size:14px;font-weight:700;color:var(--accent);">🏷️ ${d.nombre}${d.para_todos ? '<div style="font-size:11px;font-weight:700;color:#ffd700;margin-top:3px;">🏪 Para todos en el local</div>' : '<div style="font-size:11px;font-weight:600;color:var(--text-muted);margin-top:3px;">👤 Clientes registrados</div>'}</td>
         <td style="padding:11px 12px;font-size:13px;color:var(--text-muted);">${periodoLabel}</td>
         <td style="padding:11px 12px;font-size:13px;color:var(--text-muted);">${aplicaLabel}</td>
         <td style="padding:11px 12px;font-size:12px;color:var(--text-muted);">${d.metodo_pago==='efectivo'?'💵 Efectivo':d.metodo_pago==='tarjeta'?'💳 Tarjeta':'💵💳 Ambas'}</td>
-        <td style="padding:11px 12px;font-size:18px;font-weight:900;font-family:var(--mono);color:var(--accent);">${d.pct}%</td>
+        <td style="padding:11px 12px;font-size:${d.tipo_promo==='regalo'||d.tipo_promo==='segunda'?'13':'18'}px;font-weight:900;font-family:var(--mono);color:var(--accent);">${d.tipo_promo==='regalo' ? 'Lleva '+((parseInt(d.promo_cant_compra)||0)+(parseInt(d.promo_cant_regalo)||0))+' paga '+(parseInt(d.promo_cant_compra)||0) : d.tipo_promo==='segunda' ? '2da -'+d.promo_pct_segunda+'%' : d.pct+'%'}</td>
         <td style="padding:11px 12px;">
           <span style="display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;font-weight:700;
             background:${d.activo?'rgba(200,240,74,.15)':'rgba(255,255,255,.06)'};
@@ -19062,6 +19099,22 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
     var rowMP=mk('div','display:flex;gap:6px;'); rowMP.appendChild(bEf);rowMP.appendChild(bTj);rowMP.appendChild(bAmb);
     boxMPB.appendChild(rowMP);boxMPB.appendChild(inpMP);boxMP.appendChild(boxMPB);body.appendChild(boxMP);
 
+    // ── Para quién: clientes registrados (con teléfono) o todos los del mostrador ──
+    var paraTodosPrev=!!(d&&d.para_todos);
+    var boxPQ=mk('div','border:1px solid var(--border);border-radius:10px;overflow:hidden;');
+    boxPQ.appendChild(mk('div','background:var(--surface2);padding:10px 16px;font-size:12px;font-weight:800;color:var(--text-muted);text-transform:uppercase;letter-spacing:.07em;','Para quien'));
+    var boxPQB=mk('div','padding:12px 14px;');
+    var bCli=mk('button',paraTodosPrev?stMOff:stMOn,'👤 Clientes registrados');
+    var bTod=mk('button',paraTodosPrev?stMOn:stMOff,'🏪 Todos en el local');
+    var inpPT=document.createElement('input'); inpPT.type='hidden'; inpPT.id='da-para-todos'; inpPT.value=paraTodosPrev?'1':'0';
+    var infoPQ=mk('div','font-size:11px;color:var(--text-muted);margin-top:6px;');
+    function switchPQ(v){inpPT.value=v?'1':'0';bTod.style.cssText=v?stMOn:stMOff;bCli.style.cssText=v?stMOff:stMOn;
+      infoPQ.textContent=v?'Se aplica sola en el mostrador, sin cargar telefono.':'Se aplica al cargar el telefono de un cliente registrado.';}
+    bCli.onclick=function(){switchPQ(false);}; bTod.onclick=function(){switchPQ(true);};
+    var rowPQ=mk('div','display:flex;gap:6px;'); rowPQ.appendChild(bCli); rowPQ.appendChild(bTod);
+    boxPQB.appendChild(rowPQ); boxPQB.appendChild(inpPT); boxPQB.appendChild(infoPQ); boxPQ.appendChild(boxPQB); body.appendChild(boxPQ);
+    switchPQ(paraTodosPrev);
+
     // periodo
     var selTipo=mkSel('da-tipo',[['dia_semana','Dia de la semana'],['dia_mes','Dia del mes'],['rango_fechas','Rango de fechas']],d&&d.tipo||'dia_semana');
     selTipo.onchange=function(){var v=selTipo.value;wDS.style.display=v==='dia_semana'?'':'none';wDM.style.display=v==='dia_mes'?'':'none';wRng.style.display=v==='rango_fechas'?'':'none';};
@@ -19106,20 +19159,22 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
 
     // Panel regalo (lleva N paga M)
     var panelReg=mk('div',tipoPromoPrev==='regalo'?'':'display:none');
-    panelReg.appendChild(mk('div','font-size:12px;color:var(--text-muted);margin-bottom:10px;','El cliente lleva X unidades y paga solo Y (las demas son bonificadas).'));
+    panelReg.appendChild(mk('div','font-size:12px;color:var(--text-muted);margin-bottom:10px;','El cliente lleva X unidades y paga solo Y (las demas son bonificadas, siempre las mas baratas).'));
     var rReg=mk('div','display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;');
     var wRC=mk('div','flex:1;min-width:80px;');
-    var inpRegCompra=mkInp('da-reg-compra','number',d&&d.promo_cant_compra||3,'width:100%;box-sizing:border-box;background:var(--surface2);border:2px solid var(--border);border-radius:8px;padding:10px;font-size:20px;font-weight:900;font-family:var(--mono);color:var(--accent);outline:none;text-align:center;');
+    // En la base se guarda pagas (promo_cant_compra) + bonificadas (promo_cant_regalo); acá se muestra Lleva / Paga
+    var _pagaPrev=d&&d.promo_cant_compra?parseInt(d.promo_cant_compra):4, _regPrev=d&&d.promo_cant_regalo?parseInt(d.promo_cant_regalo):1;
+    var inpRegCompra=mkInp('da-reg-lleva','number',_pagaPrev+_regPrev,'width:100%;box-sizing:border-box;background:var(--surface2);border:2px solid var(--border);border-radius:8px;padding:10px;font-size:20px;font-weight:900;font-family:var(--mono);color:var(--accent);outline:none;text-align:center;');
     inpRegCompra.min=2;
     wRC.appendChild(lbl('Lleva'));wRC.appendChild(inpRegCompra);rReg.appendChild(wRC);
-    rReg.appendChild(mk('span','font-size:24px;color:var(--text-muted);padding-bottom:8px;','+'));
+    rReg.appendChild(mk('span','font-size:18px;color:var(--text-muted);padding-bottom:10px;','paga'));
     var wRR=mk('div','flex:1;min-width:80px;');
-    var inpRegRegalo=mkInp('da-reg-regalo','number',d&&d.promo_cant_regalo||1,'width:100%;box-sizing:border-box;background:var(--surface2);border:2px solid var(--border);border-radius:8px;padding:10px;font-size:20px;font-weight:900;font-family:var(--mono);color:#25D366;outline:none;text-align:center;');
+    var inpRegRegalo=mkInp('da-reg-paga','number',_pagaPrev,'width:100%;box-sizing:border-box;background:var(--surface2);border:2px solid var(--border);border-radius:8px;padding:10px;font-size:20px;font-weight:900;font-family:var(--mono);color:#25D366;outline:none;text-align:center;');
     inpRegRegalo.min=1;
-    wRR.appendChild(lbl('Bonificadas'));wRR.appendChild(inpRegRegalo);rReg.appendChild(wRR);
+    wRR.appendChild(lbl('Paga'));wRR.appendChild(inpRegRegalo);rReg.appendChild(wRR);
     panelReg.appendChild(rReg);
     var descReg=mk('div','font-size:12px;color:var(--text-muted);margin-top:8px;font-style:italic;');
-    function actualizarDescReg(){descReg.textContent='Lleva '+(parseInt(inpRegCompra.value)||3)+' y le regalas '+(parseInt(inpRegRegalo.value)||1);}
+    function actualizarDescReg(){var L=parseInt(inpRegCompra.value)||0,P=parseInt(inpRegRegalo.value)||0;descReg.textContent=(L>P&&P>=1)?('Lleva '+L+', paga '+P+' ('+(L-P)+' bonificada'+(L-P>1?'s':'')+')'):'Lleva tiene que ser mayor que Paga';}
     inpRegCompra.oninput=actualizarDescReg;inpRegRegalo.oninput=actualizarDescReg;actualizarDescReg();
     panelReg.appendChild(descReg);
 
@@ -19228,7 +19283,7 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       // valores segun tipo promo
       var pct2=0,cantCompra=0,cantRegalo=0,pctSegunda=0;
       if(tipoPromo==='pct'){pct2=parseFloat((document.getElementById('da-pct')||{}).value)||0;if(pct2<=0||pct2>100){toast('% entre 1 y 100','error');return;}}
-      else if(tipoPromo==='regalo'){cantCompra=parseInt((document.getElementById('da-reg-compra')||{}).value)||0;cantRegalo=parseInt((document.getElementById('da-reg-regalo')||{}).value)||0;if(cantCompra<2||cantRegalo<1){toast('Ingresa cantidades validas','error');return;}}
+      else if(tipoPromo==='regalo'){var _lleva=parseInt((document.getElementById('da-reg-lleva')||{}).value)||0,_paga=parseInt((document.getElementById('da-reg-paga')||{}).value)||0;if(_paga<1||_lleva<=_paga){toast('Lleva tiene que ser mayor que Paga','error');return;}cantCompra=_paga;cantRegalo=_lleva-_paga;}
 
       else if(tipoPromo==='segunda'){pctSegunda=parseFloat((document.getElementById('da-pct-segunda')||{}).value)||0;if(pctSegunda<=0||pctSegunda>100){toast('% entre 1 y 100','error');return;}}
 
@@ -19247,11 +19302,16 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       var H2={'apikey':SUPABASE_KEY,'Authorization':'Bearer '+SUPABASE_KEY,'Content-Type':'application/json'};
       var pay={empresa_id:String(empresaActual),nombre:nom,tipo:tip,valor:String(val),valor_hasta:valH,
                pct:pct2,tipo_aplicacion:tA,reglas:reg,activo:true,
-               tipo_promo:tipoPromo,promo_cant_compra:cantCompra||null,promo_cant_regalo:cantRegalo||null,promo_pct_segunda:pctSegunda||null,metodo_pago:metodoPagoVal,contar_por:contarPor};
+               tipo_promo:tipoPromo,promo_cant_compra:cantCompra||null,promo_cant_regalo:cantRegalo||null,promo_pct_segunda:pctSegunda||null,metodo_pago:metodoPagoVal,contar_por:contarPor,
+               para_todos:(document.getElementById('da-para-todos')||{}).value==='1'};
       try{
-        if(esEdicion){await fetch(SUPABASE_URL+'/rest/v1/descuentos_automaticos?id=eq.'+id,{method:'PATCH',headers:Object.assign({},H2,{'Prefer':'return=minimal'}),body:JSON.stringify(pay)});toast('Guardado','success');}
-        else{await fetch(SUPABASE_URL+'/rest/v1/descuentos_automaticos',{method:'POST',headers:Object.assign({},H2,{'Prefer':'return=minimal'}),body:JSON.stringify(pay)});toast('Creado','success');}
+        var _res;
+        if(esEdicion){_res=await fetch(SUPABASE_URL+'/rest/v1/descuentos_automaticos?id=eq.'+id,{method:'PATCH',headers:Object.assign({},H2,{'Prefer':'return=minimal'}),body:JSON.stringify(pay)});}
+        else{_res=await fetch(SUPABASE_URL+'/rest/v1/descuentos_automaticos',{method:'POST',headers:Object.assign({},H2,{'Prefer':'return=minimal'}),body:JSON.stringify(pay)});}
+        if(!_res.ok){var _err=await _res.text();throw new Error(/para_todos/.test(_err)?'falta crear la columna para_todos en Supabase':_err);}
+        toast(esEdicion?'Guardado':'Creado','success');
         ov.remove();window._daBadgeCache=null;window._descAutoBadgeCache=null;
+        window._descuentosAutoCache=null;if(window.refrescarPromoLocal)window.refrescarPromoLocal();
         await loadInformesDescuentosAuto();
       }catch(e){toast('Error: '+e.message,'error');}
     };
