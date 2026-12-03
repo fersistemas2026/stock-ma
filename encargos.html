@@ -389,7 +389,9 @@ async function init() {
   await cargar();
   document.addEventListener('click', ev => { if (!ev.target.closest('.qbox')) document.getElementById('q-res').style.display = 'none'; });
   // Refresco automático (sin pisar lo que se está editando ni un arrastre)
-  setInterval(() => { if (!document.querySelector('.ov') && !S.dragging && !document.hidden) cargar(true); }, 30000);
+  // (Ahorro Egress dic-2026) cada 60s en vez de 30s; con la ventana oculta no consulta
+  setInterval(() => { if (!document.querySelector('.ov') && !S.dragging && !document.hidden) cargar(true); }, 60000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !document.querySelector('.ov') && !S.dragging) cargar(true); });
 }
 
 // ════════════════════════════════════════════════════════════════════

@@ -338,6 +338,7 @@
   let ventaRef = {}, ventaRefFechas = [], ventaRefTxt = '';
   // central
   let cNotas = [], cEnvios = {}, cFiltro = { tipo:'', pdv:'', cerradas:false }, frescura = {};
+  let _ultPersonasFrescura = 0; // ahorro Egress dic-2026
   let personas = [];
   let cIdsVistos = null;          // ids de notas ya conocidas (para avisar las nuevas)
   let sNovedadVistas = new Set(); // novedades de la sucursal ya avisadas con sonido
@@ -510,9 +511,10 @@
     window.addEventListener('storage', e => { if (e.key === SES_KEY) chequearSesion(); });
     chequearSesion();
     // Al volver a la ventana: en la sucursal se dan por vistas las novedades; en la central se limpia el aviso
-    const alVolver = () => {
+    const alVolver = (ev) => {
       if (!ventanaActiva()) return;
       if (tabActual === 'sucursal' && !modalAbierto) cargarMisNotas().catch(() => {});
+      else if (ev && ev.type === 'visibilitychange' && (tabActual === 'central' || tabActual === 'resumen')) { _ultPollOculto = 0; poll(); }
     };
     window.addEventListener('focus', alVolver);
     document.addEventListener('visibilitychange', alVolver);
@@ -540,9 +542,15 @@
     window.location.reload();
   }
 
+  // (Ahorro Egress dic-2026) Con la ventana oculta/minimizada: como máximo 1 consulta por minuto
+  let _ultPollOculto = 0;
   async function poll() {
     chequearSesion();
     if (modalAbierto || arrastrando) return;
+    if (document.hidden) {
+      if (Date.now() - _ultPollOculto < 60000) return;
+      _ultPollOculto = Date.now();
+    }
     try {
       if (tabActual === 'central') await cargarCentral(true);
       else if (tabActual === 'resumen') await cargarResumen();
@@ -997,10 +1005,14 @@
     cIdsVistos = idsSet;
     const nNuevas = notas.filter(n => n.estado === 'nueva').length;
     ponerTitulo(nNuevas, nNuevas === 1 ? 'nota sin ver' : 'notas sin ver');
-    await cargarPersonas();
-    const st = await sbApi(`stock?empresa_id=eq.${empresaActual}&select=pdv_id,updated_at`).catch(() => []) || [];
-    frescura = {};
-    st.forEach(r => { const d = parseTs(r.updated_at); const k = String(r.pdv_id); if (d && (!frescura[k] || d > frescura[k])) frescura[k] = d; });
+    // (Ahorro Egress dic-2026) Personas y "frescura" del stock (trae TODO el stock) cada 5 min, no en cada vuelta
+    if (Date.now() - _ultPersonasFrescura >= 5 * 60 * 1000) {
+      await cargarPersonas();
+      const st = await sbApi(`stock?empresa_id=eq.${empresaActual}&select=pdv_id,updated_at`).catch(() => []) || [];
+      frescura = {};
+      st.forEach(r => { const d = parseTs(r.updated_at); const k = String(r.pdv_id); if (d && (!frescura[k] || d > frescura[k])) frescura[k] = d; });
+      _ultPersonasFrescura = Date.now();
+    }
   }
 
   async function cargarCentral(silencioso) {

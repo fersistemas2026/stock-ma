@@ -2414,6 +2414,17 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
   const DIAS = ['Lunes','Martes','Miércoles','Jueves','Viernes','Sábado','Domingo'];
   const DIA_KEYS = ['lunes','martes','miercoles','jueves','viernes','sabado','domingo'];
 
+  // (Ahorro Egress dic-2026) Igual que setInterval, pero con la ventana oculta
+  // o minimizada ejecuta como máximo una vez por minuto.
+  function intervaloAhorro(fn, ms) {
+    let ultima = 0;
+    return setInterval(() => {
+      if (document.hidden && Date.now() - ultima < 60000) return;
+      ultima = Date.now();
+      fn();
+    }, ms);
+  }
+
   async function sbApi(path, options = {}) {
     const method = (options.method || 'GET').toUpperCase();
     const headers = {
@@ -2795,7 +2806,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
   let _ultimoIntentoVisto = null;
   function iniciarPollingIntentosAdmin() {
     if (_sesionesAdminPollInterval) return;
-    _sesionesAdminPollInterval = setInterval(async () => {
+    _sesionesAdminPollInterval = intervaloAhorro(async () => {
       if (!currentUser || currentUser.role !== 'admin') return;
       try {
         let query = `sesiones_intentos?empresa_id=eq.${empresaActual}&tipo=eq.duplicado&order=created_at.desc&limit=5`;
@@ -3126,7 +3137,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     _pizarraUltimo = null;
     if (_pizarraInterval) clearInterval(_pizarraInterval);
     pizarraContar();
-    _pizarraInterval = setInterval(() => pizarraContar(), 20000);
+    _pizarraInterval = intervaloAhorro(() => pizarraContar(), 20000);
     // Cambios hechos desde la ventana de la pizarra: actualizar el numerito sin sonar
     if (!_pizarraBC && 'BroadcastChannel' in window) {
       _pizarraBC = new BroadcastChannel('pizarra_ma');
@@ -3704,12 +3715,14 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     if (realtimeChannel) return;
     try {
       // Poll every 30s for stock changes (simple realtime alternative)
+      // (Ahorro Egress dic-2026) 60s en vez de 30s, y nada con la ventana oculta
       realtimeChannel=setInterval(()=>{
+        if (document.hidden) return;
         const activePanel=document.querySelector('.neg-panel.active');
         if (!activePanel) return;
         const id=activePanel.id;
         if (id==='neg-stock') loadStockResumen();
-      }, 30000);
+      }, 60000);
     } catch(e) {}
   }
 
@@ -11305,15 +11318,52 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     const fechaEl = document.getElementById('monitor-fecha');
     if (!fechaEl.value) fechaEl.value = fechaHoyAR();
     await loadMonitor();
-    // Auto-refresh cada 30 segundos
-    if (_monitorInterval) clearInterval(_monitorInterval);
-    _monitorInterval = setInterval(() => {
-      if (document.getElementById('neg-monitor')?.style.display !== 'none') {
-        loadMonitor(true);
-      } else {
-        clearInterval(_monitorInterval);
+    // Auto-refresh cada 10 segundos (ahorro Egress dic-2026: solo trae ventas nuevas;
+    // recarga completa cada 5 min). Con la ventana oculta no consulta.
+    monitorProgramar();
+  }
+  function monitorProgramar() {
+    if (_monitorInterval) clearTimeout(_monitorInterval);
+    _monitorInterval = setTimeout(async () => {
+      _monitorInterval = null;
+      if (document.getElementById('neg-monitor')?.style.display === 'none') return; // salió del Monitor: se corta
+      if (!document.hidden) { try { await loadMonitor(true); } catch(e) {} }
+      monitorProgramar();
+    }, 10000);
+  }
+
+  // ── Datos del Monitor con caché incremental (ahorro Egress dic-2026) ──
+  let _monCache = null; // { fecha, ventas, pdvs, usuarios, buzonRows, fullAt }
+  const MON_FULL_MS = 5 * 60 * 1000;   // recarga completa (refleja ventas editadas/borradas)
+  const MON_SOLAPE_MS = 60 * 1000;     // margen para no perder ventas que llegan desordenadas
+  function monTs(raw) {
+    const t = String(raw || '').trim().replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00');
+    const d = new Date(/Z$|[+-]\d{2}:\d{2}$/.test(t) ? t : t + 'Z');
+    return isNaN(d) ? null : d;
+  }
+  async function monitorObtenerDatos(fecha, incremental) {
+    const c = _monCache;
+    if (incremental && c && c.fecha === fecha && (Date.now() - c.fullAt) < MON_FULL_MS) {
+      const ult = c.ventas.length ? monTs(c.ventas[0].created_at) : null;
+      let q = `ventas?empresa_id=eq.${empresaActual}&fecha=eq.${fecha}&select=*&order=created_at.desc`;
+      if (ult) q += `&created_at=gte.${encodeURIComponent(new Date(ult.getTime() - MON_SOLAPE_MS).toISOString())}`;
+      const nuevas = await sbApi(q) || [];
+      const ids = new Set(c.ventas.map(v => v.id));
+      const agregar = nuevas.filter(v => !ids.has(v.id));
+      if (agregar.length) {
+        c.ventas = agregar.concat(c.ventas);
+        c.ventas.sort((a, b) => (monTs(b.created_at) || 0) - (monTs(a.created_at) || 0));
       }
-    }, 30000);
+      return { ventas: c.ventas, pdvs: c.pdvs, usuarios: c.usuarios, buzonRows: c.buzonRows, cambio: agregar.length > 0 };
+    }
+    const [ventas, pdvs, usuarios, buzonRows] = await Promise.all([
+      sbApi(`ventas?empresa_id=eq.${empresaActual}&fecha=eq.${fecha}&select=*&order=created_at.desc`) || [],
+      getPdv(),
+      sbApi(`usuarios?role=eq.operador&select=username,display_name`) || [],
+      sbApi(`buzon_caja?empresa_id=eq.${empresaActual}&fecha=eq.${fecha}&select=pdv_id,monto`) || []
+    ]);
+    _monCache = { fecha, ventas: ventas || [], pdvs, usuarios, buzonRows, fullAt: Date.now() };
+    return { ventas: _monCache.ventas, pdvs, usuarios, buzonRows, cambio: true };
   }
 
   async function loadMonitor(silent = false) {
@@ -11326,13 +11376,14 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     if (!silent) body.innerHTML = '<div class="empty-state"><span class="spin"></span><p style="margin-top:12px">Cargando...</p></div>';
 
     try {
+      const { ventas, pdvs, usuarios, buzonRows, cambio } = await monitorObtenerDatos(fecha, silent);
+      if (silent && !cambio) {
+        // Sin ventas nuevas: solo actualizar la hora (no se redibuja → no salta el scroll)
+        const ahora0 = new Date().toLocaleTimeString('es-AR', {timeZone:'America/Argentina/Buenos_Aires', hour:'2-digit', minute:'2-digit'});
+        if (statusTxt) statusTxt.textContent = `Actualizado ${ahora0}`;
+        return;
+      }
       _monitorVentas = [];
-      const [ventas, pdvs, usuarios, buzonRows] = await Promise.all([
-        sbApi(`ventas?empresa_id=eq.${empresaActual}&fecha=eq.${fecha}&select=*&order=created_at.desc`) || [],
-        getPdv(),
-        sbApi(`usuarios?role=eq.operador&select=username,display_name`) || [],
-        sbApi(`buzon_caja?empresa_id=eq.${empresaActual}&fecha=eq.${fecha}&select=pdv_id,monto`) || []
-      ]);
 
       const pdvMap = {};
       pdvs.forEach(p => pdvMap[String(p.id)] = p.nombre||p.name);
@@ -21749,6 +21800,7 @@ ${items.map(it => `<div class="item"><span>${it.cantidad}x ${it.prod_nombre} ${i
     if(document.hidden)return;
     try{ if(_mcPollTimer) mcProgramarPoll(300); }catch(e){}
     try{ if(_poOpInterval) poOpStartPolling(300); }catch(e){}
+    try{ if(_monitorInterval && document.getElementById('neg-monitor')?.style.display!=='none') loadMonitor(true); }catch(e){}
   });
   // ══════════════════════════════════════ / PEDIDOS ONLINE ══
 
@@ -21807,7 +21859,7 @@ ${items.map(it => `<div class="item"><span>${it.cantidad}x ${it.prod_nombre} ${i
       _cancelIdsConocidos = existentes.map(c => c.id);
     } catch(e) { _cancelIdsConocidos = []; }
 
-    _cancelInterval = setInterval(async () => {
+    _cancelInterval = intervaloAhorro(async () => {
       if (currentUser?.role !== 'admin') return;
       try {
         const hace2h = new Date(Date.now() - 2*60*60*1000).toISOString();
@@ -22649,7 +22701,7 @@ ${items.map(it => `<div class="item"><span>${it.cantidad}x ${it.prod_nombre} ${i
       _variosIdsConocidos = new Set((existentes||[]).map(v=>v.ticket_id).filter(Boolean));
     } catch(e) { _variosIdsConocidos = new Set(); }
 
-    _variosInterval = setInterval(async () => {
+    _variosInterval = intervaloAhorro(async () => {
       if (currentUser?.role !== 'admin') return;
       try {
         const hoy = fechaHoyAR();
