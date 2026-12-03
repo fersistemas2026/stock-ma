@@ -3340,12 +3340,8 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
         initRealtime();
         // Polling para detectar intentos de sesión duplicada
         iniciarPollingIntentosAdmin();
-    // Check for unread messages every 15s
-    setInterval(()=>{
-      const chatPanel = document.getElementById('neg-mensajes');
-      if (!chatPanel || chatPanel.style.display==='none') checkNuevosMensajes();
-    }, 15000);
-    setTimeout(checkNuevosMensajes, 3000);
+    // (Ahorro Egress dic-2026) Se quitó el chequeo duplicado de mensajes cada 15s:
+    // MapChat (mcIniciar) ya hace ese chequeo para todos los usuarios, admin incluido.
       } else if (isProduccion) {
         show(document.getElementById('tab-btn-agregar'));
         hide(document.getElementById('tab-btn-ver'));
@@ -13342,10 +13338,24 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       mcMostrarFab();
       mcCargarLista();
     });
-    if (_mcPollTimer) clearInterval(_mcPollTimer);
-    _mcPollTimer = setInterval(mcCheckNuevos, 3000);
-    setTimeout(mcCheckNuevos, 1000);
+    mcProgramarPoll(1000);
     mcArchivarViejos();
+  }
+
+  // ── Ritmo del chequeo de mensajes (ahorro Egress dic-2026) ──
+  // Conversación abierta: 3s (para "escribiendo..." y respuestas rápidas)
+  // Ventana visible: 15s · Ventana oculta/minimizada: 60s
+  function mcIntervaloPoll() {
+    if (document.hidden) return 60000;
+    if (_mcPanelAbierto && _mcChatActual) return 3000;
+    return 15000;
+  }
+  function mcProgramarPoll(ms) {
+    if (_mcPollTimer) clearTimeout(_mcPollTimer);
+    _mcPollTimer = setTimeout(async () => {
+      try { await mcCheckNuevos(); } catch(e) {}
+      mcProgramarPoll();
+    }, ms ?? mcIntervaloPoll());
   }
 
   function msgIniciarPolling() { mcIniciar(); }
@@ -13387,6 +13397,7 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       else mcMostrarLista();
       mcCargarLista();
     }
+    mcProgramarPoll(); // ajusta el ritmo (abierto/cerrado)
   }
 
   function mcMostrarLista() {
@@ -13500,6 +13511,7 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
 
   async function mcAbrirChat(interlocutor, nombre) {
     _mcChatActual = { interlocutor, nombre };
+    if (_mcPanelAbierto) mcProgramarPoll(); // conversación abierta → ritmo rápido
     const lista = document.getElementById('mc-lista');
     const chat = document.getElementById('mc-chat');
     const header = document.getElementById('mc-header-titulo');
@@ -13572,8 +13584,8 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
     try {
       const username = currentUser.username;
 
-      // Chequear indicador escribiendo
-      try {
+      // Chequear indicador escribiendo (solo con una conversación abierta)
+      if (_mcPanelAbierto && _mcChatActual) try {
         const typing = await sbApi(`mc_typing?empresa_id=eq.${empresaActual}&para=eq.${username}&select=desde,updated_at`) || [];
         const ind = document.getElementById('mc-typing-indicator');
         if (ind && _mcChatActual) {
@@ -21388,6 +21400,7 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       }
       const r=await fetch(url,{headers:H2});
       _poOpPedidos=r.ok?await r.json():[];
+      _poOpUltimaCarga=Date.now();
     }catch(e){_poOpPedidos=[];}
     poOpActualizarBadge();
     poOpRender();
@@ -21641,33 +21654,59 @@ ${items.map(it => `<div class="item"><span>${it.cantidad}x ${it.prod_nombre} ${i
   async function poOpFetchNuevos(){
     const H2={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
     const pdvId=_sesionId||'';
-    let url=`${SUPABASE_URL}/rest/v1/pedidos_online?empresa_id=eq.${empresaActual}&estado=eq.nuevo&order=created_at.desc&limit=50`;
+    // Solo los ids (ahorro Egress dic-2026): el pedido completo se toma de poOpCargar
+    let url=`${SUPABASE_URL}/rest/v1/pedidos_online?empresa_id=eq.${empresaActual}&estado=eq.nuevo&order=created_at.desc&limit=50&select=id`;
     if(pdvId)url+=`&pdv_id=eq.${pdvId}`;
     const r=await fetch(url,{headers:H2});
     return r.ok?await r.json():[];
   }
 
-  function poOpStartPolling(){
-    if(_poOpInterval)clearInterval(_poOpInterval);
-    _poOpInterval=setInterval(async()=>{
-      if(currentUser?.role==='admin')return;
-      try{
-        const nuevos=await poOpFetchNuevos();
-        if(_poOpIdsConocidos!==null){
-          const sinVer=nuevos.filter(p=>!_poOpIdsConocidos.includes(p.id));
-          if(sinVer.length>0){
-            _poOpIdsConocidos=[..._poOpIdsConocidos,...sinVer.map(p=>p.id)];
-            await poOpCargar();
-            poOpSonido();
-            poOpMostrarModalPedido(sinVer[0]);
-            return;
+  // ── Ritmo del chequeo de pedidos online (ahorro Egress dic-2026) ──
+  // Cada 20s (60s con la ventana oculta) se pregunta SOLO si hay pedidos nuevos (ids).
+  // La lista completa se recarga: al llegar uno nuevo, con el panel abierto,
+  // o cada 2 minutos como máximo (para ver cambios de estado hechos desde otra PC).
+  let _poOpUltimaCarga=0;
+  const PO_OP_RECARGA_MS=120000;
+  function poOpPanelAbierto(){
+    const m=document.getElementById('modal-pedidos-op');
+    return !!m && m.style.display!=='none' && !document.hidden;
+  }
+  async function poOpCargarSiCorresponde(){
+    if(poOpPanelAbierto() || Date.now()-_poOpUltimaCarga>=PO_OP_RECARGA_MS) await poOpCargar();
+  }
+  async function poOpChequear(){
+    if(currentUser?.role==='admin')return;
+    try{
+      const nuevos=await poOpFetchNuevos();
+      if(_poOpIdsConocidos!==null){
+        const sinVer=nuevos.filter(p=>!_poOpIdsConocidos.includes(p.id));
+        if(sinVer.length>0){
+          _poOpIdsConocidos=[..._poOpIdsConocidos,...sinVer.map(p=>p.id)];
+          await poOpCargar();
+          poOpSonido();
+          let completo=_poOpPedidos.find(p=>p.id===sinVer[0].id);
+          if(!completo){
+            try{
+              const H2={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+              const r=await fetch(`${SUPABASE_URL}/rest/v1/pedidos_online?id=eq.${sinVer[0].id}&select=*`,{headers:H2});
+              completo=r.ok?(await r.json())[0]:null;
+            }catch(e){}
           }
-        } else {
-          _poOpIdsConocidos=nuevos.map(p=>p.id);
+          if(completo) poOpMostrarModalPedido(completo);
+          return;
         }
-        await poOpCargar();
-      }catch(e){await poOpCargar();}
-    },20000);
+      } else {
+        _poOpIdsConocidos=nuevos.map(p=>p.id);
+      }
+      await poOpCargarSiCorresponde();
+    }catch(e){await poOpCargarSiCorresponde();}
+  }
+  function poOpStartPolling(ms){
+    if(_poOpInterval)clearTimeout(_poOpInterval);
+    _poOpInterval=setTimeout(async()=>{
+      await poOpChequear();
+      poOpStartPolling();
+    }, ms ?? (document.hidden?60000:20000));
   }
 
   function poOpAbrirModal(){
@@ -21704,6 +21743,13 @@ ${items.map(it => `<div class="item"><span>${it.cantidad}x ${it.prod_nombre} ${i
     }catch(e){}
     poOpStartPolling();
   }
+
+  // ── Al volver a la ventana: chequear al instante (ahorro Egress dic-2026) ──
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden)return;
+    try{ if(_mcPollTimer) mcProgramarPoll(300); }catch(e){}
+    try{ if(_poOpInterval) poOpStartPolling(300); }catch(e){}
+  });
   // ══════════════════════════════════════ / PEDIDOS ONLINE ══
 
   // ══════════════════════════════════════ CANCELACIONES ADMIN ══
