@@ -548,6 +548,7 @@
               <option value="descuentosAuto">🏷️ Descuentos automáticos</option>
               <option value="ranking">🏆 Ranking productos/sabores</option>
               <option value="horarios">🕐 Horarios de venta</option>
+              <option value="evolucion">📅 Evolución mensual</option>
               <option value="pdvMetricas">📊 Métricas por PDV</option>
               <option value="clientesDia">👥 Clientes incorporados por día</option>
               <option value="cancelaciones">⚠️ Cancelaciones</option>
@@ -6198,6 +6199,8 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
   }
 
   async function loadInformes() {
+    // Evolución mensual usa sus propios 13 meses (no depende del período elegido)
+    if ((document.getElementById('inf-seccion')?.value) === 'evolucion') { await loadInformesEvolucion(); return; }
     const range=getInfDateRange();
     if (!range) { toast('Seleccioná un período válido','error'); return; }
     const seccion=document.getElementById('inf-seccion')?.value||'stock';
@@ -19060,6 +19063,150 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
     } catch(e) {
       body.innerHTML = `<div class="empty-state">⚠️<p>Error: ${e.message}</p></div>`;
       console.error('[Horarios]', e);
+    }
+  }
+
+  // ══════════════════════════════════════ EVOLUCIÓN MENSUAL ══
+  // Usa la vista SQL ventas_diarias_pdv (totales por día y sucursal): trae pocas filas en vez de cada renglón de venta.
+  async function loadInformesEvolucion() {
+    const body = document.getElementById('inf-body');
+    if (!body) return;
+    body.innerHTML = `<div class="empty-state"><span class="spin"></span><p style="margin-top:12px">Armando evolución mensual...</p></div>`;
+    try {
+      const hoy = fechaHoyAR();                       // 'YYYY-MM-DD'
+      const [hy, hm, hd] = hoy.split('-').map(Number);
+      // 13 meses: el mismo mes del año pasado → el mes actual
+      const meses = [];
+      for (let i = 12; i >= 0; i--) { const d = new Date(hy, hm - 1 - i, 1); meses.push(d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')); }
+      const mesActual = meses[12], mesAnioAnt = meses[0];
+      const desde = mesAnioAnt + '-01';
+      const [filas, pdvs] = await Promise.all([
+        sbApi(`ventas_diarias_pdv?empresa_id=eq.${empresaActual}&fecha=gte.${desde}&fecha=lte.${hoy}&select=fecha,pdv_id,total,clientes`) || [],
+        getPdv()
+      ]);
+      const pdvNombre = {};
+      pdvs.forEach(p => pdvNombre[String(p.id)] = p.nombre || p.name || String(p.id));
+      // agg[pdv][mes] = { total, clientes } ; mismaFecha[pdv] = lo vendido el mes del año pasado hasta el mismo día de hoy
+      const agg = {}, mismaFecha = {};
+      (filas || []).forEach(f => {
+        const pid = String(f.pdv_id || ''); const mes = String(f.fecha).slice(0, 7); const dia = +String(f.fecha).slice(8, 10);
+        const t = parseFloat(f.total) || 0, c = parseInt(f.clientes) || 0;
+        const a = ((agg[pid] = agg[pid] || {})[mes] = agg[pid][mes] || { total: 0, clientes: 0 });
+        a.total += t; a.clientes += c;
+        if (mes === mesAnioAnt && dia <= hd) { const m = (mismaFecha[pid] = mismaFecha[pid] || { total: 0, clientes: 0 }); m.total += t; m.clientes += c; }
+        if (!pdvNombre[pid]) pdvNombre[pid] = 'PDV ' + pid.slice(0, 4);
+      });
+      const pids = Object.keys(agg).sort((a, b) => {
+        const s = p => Object.values(agg[p]).reduce((x, y) => x + y.total, 0); return s(b) - s(a); });
+      if (!pids.length) { body.innerHTML = `<div class="empty-state">📅<p>No hay ventas en los últimos 13 meses.</p></div>`; return; }
+
+      const MES_CORTO = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
+      const lbl = ym => MES_CORTO[+ym.slice(5, 7) - 1] + ' ' + ym.slice(2, 4) + (ym === mesActual ? '*' : '');
+      const COLORES = ['#60a5fa','#f97316','#34d399','#fbbf24','#c084fc','#f472b6','#22d3ee','#f87171','#a3e635','#94a3b8'];
+      const colorPdv = {}; pids.forEach((p, i) => colorPdv[p] = COLORES[i % COLORES.length]);
+      const fmt$ = n => '$' + Math.round(n || 0).toLocaleString('es-AR');
+      const fmtM = n => Math.abs(n) >= 1e6 ? '$' + (n / 1e6).toLocaleString('es-AR', { maximumFractionDigits: 1 }) + ' M' : fmt$(n);
+      const pct = (a, b) => b ? (a / b - 1) * 100 : null;
+      const flecha = p => p == null ? '' : `<span style="color:${p >= 0 ? '#22c55e' : '#ef4444'};font-size:10.5px;">${p >= 0 ? '▲ +' : '▼ '}${p.toFixed(0)}%</span>`;
+
+      window._evoState = window._evoState || { desde: 0, hasta: 12, met: 'total', ocultos: {} };
+      window._evoRender = function() {
+        const st = window._evoState;
+        let a = Math.min(st.desde, st.hasta), b = Math.max(st.desde, st.hasta);
+        const idx = []; for (let i = a; i <= b; i++) idx.push(i);
+        const met = st.met, esPlata = met === 'total';
+        const fV = v => esPlata ? fmtM(v) : Math.round(v).toLocaleString('es-AR');
+        const fVfull = v => esPlata ? fmt$(v) : Math.round(v).toLocaleString('es-AR');
+        const val = (p, ym) => agg[p]?.[ym]?.[met] || 0;
+        const tot = ym => pids.reduce((s, p) => s + val(p, ym), 0);
+        const totMF = () => pids.reduce((s, p) => s + (mismaFecha[p]?.[met] || 0), 0);
+
+        // Controles
+        const btn = (on, txt, fn) => `<button onclick="${fn}" style="padding:6px 12px;border-radius:7px;border:1px solid ${on?'var(--accent)':'var(--border)'};background:${on?'var(--accent)':'var(--surface2)'};color:${on?'#fff':'var(--text)'};font-size:12px;font-weight:700;cursor:pointer;">${txt}</button>`;
+        const sel = (campo, v) => `<select onchange="window._evoSet('${campo}',+this.value)" style="background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:12px;color:var(--text);">${meses.map((m, i) => `<option value="${i}" ${i === v ? 'selected' : ''}>${lbl(m)}</option>`).join('')}</select>`;
+        const controles = `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px;">
+          <span style="font-size:12px;color:var(--text-muted);">Desde</span>${sel('desde', st.desde)}
+          <span style="font-size:12px;color:var(--text-muted);">Hasta</span>${sel('hasta', st.hasta)}
+          <span style="width:10px;"></span>
+          ${btn(esPlata, '💰 $ vendido', "window._evoSet('met','total')")}
+          ${btn(!esPlata, '👥 Clientes', "window._evoSet('met','clientes')")}
+        </div>`;
+
+        // KPIs (el mes en curso no entra en promedio ni "mejor mes")
+        const completos = idx.filter(i => meses[i] !== mesActual);
+        const sumP = idx.reduce((s, i) => s + tot(meses[i]), 0);
+        const prom = completos.length ? completos.reduce((s, i) => s + tot(meses[i]), 0) / completos.length : sumP;
+        const mejor = completos.length ? completos.reduce((x, i) => tot(meses[i]) > tot(meses[x]) ? i : x, completos[0]) : null;
+        let k4lbl, k4val;
+        if (meses[b] === mesActual) { k4lbl = `${lbl(mesActual).replace('*','')} vs ${lbl(mesAnioAnt)} (al día ${hd})`; k4val = pct(tot(mesActual), totMF()); }
+        else { k4lbl = b > a ? `${lbl(meses[b])} vs ${lbl(meses[b-1])}` : 'Variación'; k4val = b > a ? pct(tot(meses[b]), tot(meses[b-1])) : null; }
+        const card = (l, v, extra = '') => `<div style="flex:1;min-width:150px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;"><div style="font-size:11px;color:var(--text-muted);font-family:var(--mono);text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px;">${l}</div><div style="font-size:20px;font-weight:900;font-family:var(--mono);color:var(--text);">${v}</div>${extra}</div>`;
+        const kpis = `<div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px;">
+          ${card('Total del período', fVfull(sumP))}
+          ${card('Promedio por mes', fVfull(prom), `<div style="font-size:10.5px;color:var(--text-muted);">meses completos</div>`)}
+          ${card('Mejor mes', mejor != null ? lbl(meses[mejor]) : '—', mejor != null ? `<div style="font-size:10.5px;color:var(--text-muted);">${fVfull(tot(meses[mejor]))}</div>` : '')}
+          ${card(k4lbl, k4val == null ? '—' : `<span style="color:${k4val >= 0 ? '#22c55e' : '#ef4444'}">${k4val >= 0 ? '+' : ''}${k4val.toFixed(1)}%</span>`)}
+        </div>`;
+
+        // Gráficos (SVG propio, mismo estilo que Comparativas)
+        const GW = 780, GH = 200, PL = 56, PR = 12, PT = 14, PB = 24;
+        const band = (GW - PL - PR) / idx.length;
+        const ejes = vals => {
+          const mx = Math.max(1, ...vals);
+          const y = v => PT + (GH - PT - PB) * (1 - v / mx);
+          const grid = [0, 0.5, 1].map(f => `<line x1="${PL}" x2="${GW-PR}" y1="${y(mx*f)}" y2="${y(mx*f)}" stroke="var(--border)" stroke-width="1"/><text x="${PL-6}" y="${y(mx*f)+3}" text-anchor="end" font-size="9.5" fill="var(--text-muted)">${fV(mx*f)}</text>`).join('');
+          const xl = idx.map((i, j) => `<text x="${PL + band*(j+0.5)}" y="${GH-7}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${lbl(meses[i])}</text>`).join('');
+          return { y, grid, xl };
+        };
+        const totales = idx.map(i => tot(meses[i]));
+        const e1 = ejes(totales);
+        const barras = idx.map((i, j) => { const v = totales[j]; if (!v) return ''; const parcial = meses[i] === mesActual;
+          return `<rect x="${(PL + band*j + band*0.22).toFixed(1)}" y="${e1.y(v).toFixed(1)}" width="${(band*0.56).toFixed(1)}" height="${(GH-PB-e1.y(v)).toFixed(1)}" rx="3" fill="var(--accent)" opacity="${parcial ? 0.45 : 1}"><title>${lbl(meses[i])}: ${fVfull(v)}${parcial ? ' (mes en curso)' : ''}</title></rect>`; }).join('');
+        const visibles = pids.filter(p => !st.ocultos[p]);
+        const e2 = ejes(visibles.flatMap(p => idx.map(i => val(p, meses[i]))));
+        const lineas = visibles.map(p => {
+          const pts = idx.map((i, j) => ({ x: PL + band*(j+0.5), y: e2.y(val(p, meses[i])), v: val(p, meses[i]), m: meses[i] }));
+          return `<polyline points="${pts.map(q => q.x.toFixed(1)+','+q.y.toFixed(1)).join(' ')}" fill="none" stroke="${colorPdv[p]}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>`
+            + pts.map(q => `<circle cx="${q.x.toFixed(1)}" cy="${q.y.toFixed(1)}" r="3.5" fill="${colorPdv[p]}" stroke="var(--surface)" stroke-width="1.5"><title>${pdvNombre[p]} · ${lbl(q.m)}: ${fVfull(q.v)}</title></circle>`).join('');
+        }).join('');
+        const leyenda = pids.map(p => `<span onclick="window._evoToggle('${p}')" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;opacity:${st.ocultos[p] ? 0.35 : 1};margin-right:12px;"><span style="width:16px;height:3px;border-radius:2px;background:${colorPdv[p]};"></span>${pdvNombre[p]}</span>`).join('');
+        const tit = t => `<div style="font-size:11px;color:var(--text-muted);font-weight:700;text-transform:uppercase;letter-spacing:.06em;margin:4px 0 8px;">${t}</div>`;
+        const graficos = `<div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:16px;background:var(--surface);">
+            ${tit(`📊 Total general por mes · ${esPlata ? '$ vendido' : 'clientes'}`)}
+            <div style="overflow-x:auto;"><svg viewBox="0 0 ${GW} ${GH}" width="100%" style="max-width:${GW}px;display:block;">${e1.grid}${barras}${e1.xl}</svg></div>
+            ${tit('🏪 Por sucursal (tocá para ocultar/mostrar)')}
+            <div style="margin-bottom:6px;">${leyenda}</div>
+            <div style="overflow-x:auto;"><svg viewBox="0 0 ${GW} ${GH}" width="100%" style="max-width:${GW}px;display:block;">${e2.grid}${lineas}${e2.xl}</svg></div>
+          </div>`;
+
+        // Tabla: valor + variación vs mes anterior (el mes en curso: vs mismo mes del año pasado a la misma fecha)
+        const th = 'padding:7px 9px;border-bottom:1px solid var(--border);font-size:12px;text-align:right;white-space:nowrap;';
+        const celdaT = (v, p) => `<td style="${th}font-family:var(--mono);">${fV(v)}<br>${flecha(p)}</td>`;
+        const filasT = idx.map((i, j) => {
+          const ym = meses[i], enCurso = ym === mesActual;
+          const prev = j > 0 ? meses[idx[j-1]] : (i > 0 ? meses[i-1] : null);
+          const varP = p => enCurso ? pct(val(p, ym), mismaFecha[p]?.[met] || 0) : prev ? pct(val(p, ym), val(p, prev)) : null;
+          const varT = enCurso ? pct(tot(ym), totMF()) : prev ? pct(tot(ym), tot(prev)) : null;
+          return `<tr><td style="${th}text-align:left;font-weight:700;">${lbl(ym)}</td>${pids.map(p => celdaT(val(p, ym), varP(p))).join('')}<td style="${th}font-family:var(--mono);font-weight:800;">${fV(tot(ym))}<br>${flecha(varT)}</td></tr>`;
+        }).reverse().join('');
+        const tabla = `<div style="font-size:12px;font-weight:800;color:var(--text-muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px;">📋 Detalle por mes</div>
+          <div style="overflow-x:auto;border:1px solid var(--border);border-radius:10px;">
+            <table style="width:100%;border-collapse:collapse;">
+              <thead><tr style="background:var(--surface2);"><th style="${th}text-align:left;">Mes</th>${pids.map(p => `<th style="${th}">${pdvNombre[p]}</th>`).join('')}<th style="${th}">Total</th></tr></thead>
+              <tbody>${filasT}</tbody>
+            </table>
+          </div>
+          <div style="font-size:11px;color:var(--text-muted);margin:8px 2px 0;line-height:1.5;">▲▼ contra el mes anterior. * ${lbl(mesActual).replace('*','')} está en curso: su variación se compara con ${lbl(mesAnioAnt)} <b>hasta el mismo día (${hd})</b>, para que sea justa. Incluye mostrador, tienda online y encargos. "Clientes" = tickets distintos (las señas no suman clientes).</div>`;
+
+        body.innerHTML = controles + kpis + graficos + tabla;
+      };
+      window._evoSet = function(campo, v) { window._evoState[campo] = v; window._evoRender(); };
+      window._evoToggle = function(p) { const o = window._evoState.ocultos; o[p] = !o[p]; window._evoRender(); };
+      window._evoRender();
+    } catch (e) {
+      const msg = /ventas_diarias_pdv/.test(e.message || '') ? 'Falta crear la vista ventas_diarias_pdv en Supabase.' : e.message;
+      body.innerHTML = `<div class="empty-state">⚠️<p>Error: ${msg}</p></div>`;
+      console.error('[Evolución]', e);
     }
   }
 
