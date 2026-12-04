@@ -19109,8 +19109,124 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
       const pct = (a, b) => b ? (a / b - 1) * 100 : null;
       const flecha = p => p == null ? '' : `<span style="color:${p >= 0 ? '#22c55e' : '#ef4444'};font-size:10.5px;">${p >= 0 ? '▲ +' : '▼ '}${p.toFixed(0)}%</span>`;
 
+      // ── Pestañas Sucursales / Productos ──
+      const pestanias = () => {
+        const t = window._evoState.tab || 'suc';
+        const b = (k, txt) => `<button onclick="window._evoSet('tab','${k}')" style="padding:8px 16px;border:none;border-bottom:3px solid ${t===k?'var(--accent)':'transparent'};background:none;color:${t===k?'var(--text)':'var(--text-muted)'};font-size:14px;font-weight:800;cursor:pointer;">${txt}</button>`;
+        return `<div style="display:flex;gap:4px;border-bottom:1px solid var(--border);margin-bottom:14px;">${b('suc','🏪 Sucursales')}${b('prod','📦 Productos')}</div>`;
+      };
+
+      // ── Productos (vista ventas_mensuales_producto: por mes, sucursal, producto y gusto) ──
+      let _prodFilas = null;
+      async function renderProductos() {
+        const st = window._evoState;
+        if (!_prodFilas) {
+          body.innerHTML = pestanias() + `<div class="empty-state"><span class="spin"></span><p style="margin-top:12px">Cargando productos...</p></div>`;
+          try {
+            _prodFilas = await sbApi(`ventas_mensuales_producto?empresa_id=eq.${empresaActual}&mes=gte.${mesAnioAnt}&select=mes,pdv_id,prod_id,prod_nombre,gusto_id,gusto_nombre,unidades,total`) || [];
+          } catch (e) {
+            const msg = /ventas_mensuales_producto/.test(e.message || '') ? 'Falta crear la vista ventas_mensuales_producto en Supabase.' : e.message;
+            body.innerHTML = pestanias() + `<div class="empty-state">⚠️<p>Error: ${msg}</p></div>`; return;
+          }
+        }
+        let a = Math.min(st.desde, st.hasta), b = Math.max(st.desde, st.hasta);
+        const idx = []; for (let i = a; i <= b; i++) idx.push(i);
+        const mesesR = idx.map(i => meses[i]);
+        const pdvF = st.pdvProd || 'todos';
+        const esU = (st.metProd || 'unidades') === 'unidades';
+        const campo = esU ? 'unidades' : 'total';
+        // prods[pk] = { nombre, m:{mes:valor}, gustos:{ gk:{ nombre, m:{} } } }
+        const prods = {};
+        _prodFilas.forEach(f => {
+          if (pdvF !== 'todos' && String(f.pdv_id) !== pdvF) return;
+          const pk = f.prod_id || ('n:' + (f.prod_nombre || '?'));
+          const gk = f.gusto_id || ('n:' + (f.gusto_nombre || ''));
+          const v = parseFloat(f[campo]) || 0;
+          const p = (prods[pk] = prods[pk] || { nombre: f.prod_nombre || 'Sin nombre', m: {}, gustos: {} });
+          if (f.prod_nombre) p.nombre = f.prod_nombre;
+          p.m[f.mes] = (p.m[f.mes] || 0) + v;
+          const g = (p.gustos[gk] = p.gustos[gk] || { nombre: f.gusto_nombre || 'Sin gusto', m: {} });
+          if (f.gusto_nombre) g.nombre = f.gusto_nombre;
+          g.m[f.mes] = (g.m[f.mes] || 0) + v;
+        });
+        const totR = o => mesesR.reduce((s, m) => s + (o.m[m] || 0), 0);
+        const lista = Object.entries(prods).filter(([, p]) => totR(p) > 0).sort((x, y) => totR(y[1]) - totR(x[1]));
+        const fV = v => esU ? Math.round(v).toLocaleString('es-AR') + ' u' : fmtM(v);
+        // Último mes completo dentro del rango y su anterior
+        const completosR = mesesR.filter(m => m !== mesActual);
+        const mUlt = completosR[completosR.length - 1] || null, mAnt = completosR[completosR.length - 2] || null;
+
+        const btn = (on, txt, fn) => `<button onclick="${fn}" style="padding:6px 12px;border-radius:7px;border:1px solid ${on?'var(--accent)':'var(--border)'};background:${on?'var(--accent)':'var(--surface2)'};color:${on?'#fff':'var(--text)'};font-size:12px;font-weight:700;cursor:pointer;">${txt}</button>`;
+        const selMes = (c, v) => `<select onchange="window._evoSet('${c}',+this.value)" style="background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:12px;color:var(--text);">${meses.map((m, i) => `<option value="${i}" ${i === v ? 'selected' : ''}>${lbl(m)}</option>`).join('')}</select>`;
+        const selPdv = `<select onchange="window._evoSet('pdvProd',this.value)" style="background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-size:12px;color:var(--text);"><option value="todos">🏪 Todas las sucursales</option>${pids.map(p => `<option value="${p}" ${p === pdvF ? 'selected' : ''}>${pdvNombre[p]}</option>`).join('')}</select>`;
+        const controles = `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px;">
+          ${selPdv}<span style="width:6px;"></span>
+          <span style="font-size:12px;color:var(--text-muted);">Desde</span>${selMes('desde', st.desde)}
+          <span style="font-size:12px;color:var(--text-muted);">Hasta</span>${selMes('hasta', st.hasta)}
+          <span style="width:6px;"></span>
+          ${btn(esU, '📦 Unidades', "window._evoSet('metProd','unidades')")}
+          ${btn(!esU, '💰 $ vendido', "window._evoSet('metProd','total')")}
+        </div>`;
+        if (!lista.length) { body.innerHTML = pestanias() + controles + `<div class="empty-state">📦<p>Sin ventas de productos en ese rango.</p></div>`; return; }
+
+        const spark = o => {
+          const vals = mesesR.map(m => o.m[m] || 0), w = 118, h = 28;
+          const mx = Math.max(...vals), mn = Math.min(...vals);
+          const y = v => h - 4 - (h - 8) * ((v - mn) / ((mx - mn) || 1));
+          const n = Math.max(vals.length - 1, 1);
+          const pts = vals.map((v, i) => `${(3 + i * (w - 6) / n).toFixed(1)},${y(v).toFixed(1)}`);
+          const ultimo = pts[pts.length - 1].split(',');
+          return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;margin:auto;"><polyline points="${pts.join(' ')}" fill="none" stroke="var(--accent)" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${ultimo[0]}" cy="${ultimo[1]}" r="2.5" fill="var(--accent)"/></svg>`;
+        };
+        const th = 'padding:7px 9px;border-bottom:1px solid var(--border);font-size:12px;text-align:right;white-space:nowrap;';
+        const encab = primera => `<tr style="background:var(--surface2);"><th style="${th}text-align:left;">${primera}</th><th style="${th}text-align:center;">${lbl(mesesR[0])} → ${lbl(mesesR[mesesR.length-1])}</th><th style="${th}">Total</th><th style="${th}">${mUlt ? lbl(mUlt) : '—'}</th><th style="${th}">${mAnt ? 'vs ' + lbl(mAnt) : ''}</th></tr>`;
+        const fila = (o, nombre, extra) => {
+          const vU = mUlt ? (o.m[mUlt] || 0) : null, p = mUlt && mAnt ? pct(o.m[mUlt] || 0, o.m[mAnt] || 0) : null;
+          return `<tr ${extra}><td style="${th}text-align:left;font-weight:700;">${nombre}</td><td style="${th}text-align:center;">${spark(o)}</td><td style="${th}font-family:var(--mono);">${fV(totR(o))}</td><td style="${th}font-family:var(--mono);">${vU != null ? fV(vU) : '—'}</td><td style="${th}">${flecha(p)}</td></tr>`;
+        };
+        if (!st.prodSel || !prods[st.prodSel] || !totR(prods[st.prodSel])) st.prodSel = lista[0][0];
+        const tablaProd = `<div style="font-size:12px;font-weight:800;color:var(--text-muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px;">📦 Productos · tocá uno para ver sus gustos</div>
+          <div style="overflow-x:auto;border:1px solid var(--border);border-radius:10px;margin-bottom:18px;"><table style="width:100%;border-collapse:collapse;">
+            <thead>${encab('Producto')}</thead>
+            <tbody>${lista.map(([pk, p]) => fila(p, (pk === st.prodSel ? '▶ ' : '') + p.nombre, `onclick="window._evoSet('prodSel','${pk.replace(/'/g, "\\'")}')" style="cursor:pointer;${pk === st.prodSel ? 'background:rgba(255,107,0,.10);' : ''}"`)).join('')}</tbody>
+          </table></div>`;
+
+        // Detalle del producto elegido: una línea por gusto (los 8 principales; el resto en "Otros")
+        const P = prods[st.prodSel];
+        let gustos = Object.entries(P.gustos).filter(([, g]) => totR(g) > 0).sort((x, y) => totR(y[1]) - totR(x[1]));
+        if (gustos.length > 8) {
+          const otros = { nombre: 'Otros (' + (gustos.length - 7) + ')', m: {} };
+          gustos.slice(7).forEach(([, g]) => Object.entries(g.m).forEach(([m, v]) => otros.m[m] = (otros.m[m] || 0) + v));
+          gustos = gustos.slice(0, 7).concat([['_otros', otros]]);
+        }
+        const GW = 780, GH = 210, PL = 56, PR = 12, PT = 14, PB = 24, band = (GW - PL - PR) / mesesR.length;
+        const mx = Math.max(1, ...gustos.flatMap(([, g]) => mesesR.map(m => g.m[m] || 0)));
+        const y = v => PT + (GH - PT - PB) * (1 - v / mx);
+        const grid = [0, 0.5, 1].map(f => `<line x1="${PL}" x2="${GW-PR}" y1="${y(mx*f)}" y2="${y(mx*f)}" stroke="var(--border)" stroke-width="1"/><text x="${PL-6}" y="${y(mx*f)+3}" text-anchor="end" font-size="9.5" fill="var(--text-muted)">${fV(mx*f)}</text>`).join('');
+        const xl = mesesR.map((m, j) => `<text x="${PL + band*(j+0.5)}" y="${GH-7}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${lbl(m)}</text>`).join('');
+        const lineas = gustos.map(([gk, g], i) => {
+          const c = COLORES[i % COLORES.length];
+          const pts = mesesR.map((m, j) => ({ x: PL + band*(j+0.5), y: y(g.m[m] || 0), v: g.m[m] || 0, m }));
+          return `<polyline points="${pts.map(q => q.x.toFixed(1)+','+q.y.toFixed(1)).join(' ')}" fill="none" stroke="${c}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>`
+            + pts.map(q => `<circle cx="${q.x.toFixed(1)}" cy="${q.y.toFixed(1)}" r="3.2" fill="${c}" stroke="var(--surface)" stroke-width="1.5"><title>${g.nombre} · ${lbl(q.m)}: ${fV(q.v)}</title></circle>`).join('');
+        }).join('');
+        const leyenda = gustos.map(([, g], i) => `<span style="display:inline-flex;align-items:center;gap:6px;font-size:12px;margin-right:12px;"><span style="width:16px;height:3px;border-radius:2px;background:${COLORES[i % COLORES.length]};"></span>${g.nombre}</span>`).join('');
+        const soloSinGusto = gustos.length === 1 && gustos[0][1].nombre === 'Sin gusto';
+        const detalle = `<div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:var(--surface);">
+            <div style="font-size:15px;font-weight:800;margin-bottom:8px;">${P.nombre} — ${soloSinGusto ? 'evolución' : 'por gusto'}${pdvF !== 'todos' ? ' · ' + pdvNombre[pdvF] : ''}</div>
+            <div style="margin-bottom:6px;">${leyenda}</div>
+            <div style="overflow-x:auto;"><svg viewBox="0 0 ${GW} ${GH}" width="100%" style="max-width:${GW}px;display:block;">${grid}${lineas}${xl}</svg></div>
+            ${soloSinGusto ? '' : `<div style="overflow-x:auto;border:1px solid var(--border);border-radius:10px;margin-top:12px;"><table style="width:100%;border-collapse:collapse;">
+              <thead>${encab('Gusto')}</thead><tbody>${gustos.map(([, g]) => fila(g, g.nombre, '')).join('')}</tbody></table></div>`}
+          </div>
+          <div style="font-size:11px;color:var(--text-muted);margin:8px 2px 0;line-height:1.5;">Incluye mostrador, tienda online y entregas de encargos. No incluye señas ni "Varios". ${mUlt ? `La variación compara ${lbl(mUlt)} contra ${mAnt ? lbl(mAnt) : 'el mes anterior'} (meses completos).` : ''} * ${lbl(mesActual).replace('*','')} está en curso.</div>`;
+
+        body.innerHTML = pestanias() + controles + tablaProd + detalle;
+      }
+
       window._evoState = window._evoState || { desde: 0, hasta: 12, met: 'total', ocultos: {} };
       window._evoRender = function() {
+        if (window._evoState.tab === 'prod') { renderProductos(); return; }
         const st = window._evoState;
         let a = Math.min(st.desde, st.hasta), b = Math.max(st.desde, st.hasta);
         const idx = []; for (let i = a; i <= b; i++) idx.push(i);
@@ -19198,7 +19314,7 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
           </div>
           <div style="font-size:11px;color:var(--text-muted);margin:8px 2px 0;line-height:1.5;">▲▼ contra el mes anterior. * ${lbl(mesActual).replace('*','')} está en curso: su variación se compara con ${lbl(mesAnioAnt)} <b>hasta el mismo día (${hd})</b>, para que sea justa. Incluye mostrador, tienda online y encargos. "Clientes" = tickets distintos (las señas no suman clientes).</div>`;
 
-        body.innerHTML = controles + kpis + graficos + tabla;
+        body.innerHTML = pestanias() + controles + kpis + graficos + tabla;
       };
       window._evoSet = function(campo, v) { window._evoState[campo] = v; window._evoRender(); };
       window._evoToggle = function(p) { const o = window._evoState.ocultos; o[p] = !o[p]; window._evoRender(); };
