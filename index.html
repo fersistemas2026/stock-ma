@@ -1904,6 +1904,10 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
         <div class="po-acc-body">
           <p style="font-size:12px;color:var(--text-muted);margin-bottom:6px">Subí una foto por producto para la tienda online.</p>
           <p style="font-size:11px;color:var(--text-muted);margin-bottom:14px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:7px 10px;">📐 Medidas recomendadas: <b>600 × 600px</b> (cuadrada) · Formato JPG o PNG · Peso máx. 300KB · Se recorta automáticamente al centro</p>
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap">
+            <button id="po-optimizar-fotos-btn" onclick="poOptimizarFotosExistentes()" class="btn-outline" style="font-size:12px;padding:6px 12px">⚡ Optimizar fotos existentes</button>
+            <span id="po-optimizar-fotos-msg" style="font-size:12px;color:var(--text-muted)">Achica las fotos ya cargadas para que la tienda gaste menos datos.</span>
+          </div>
           <div id="po-config-fotos"><div style="color:var(--text-muted);font-size:13px">Cargando...</div></div>
         </div>
       </div>
@@ -20897,25 +20901,33 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
           sy = (img.height - sh) / 2;
         }
         ctx.drawImage(img, sx, sy, sw, sh, 0, 0, size, size);
+        // WebP liviano; si el navegador no lo soporta, JPEG comprimido
         canvas.toBlob(blob => {
-          if (!blob) reject(new Error('No se pudo procesar la imagen'));
-          else resolve(new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' }));
-        }, 'image/jpeg', 0.88);
+          if (blob && blob.type === 'image/webp') {
+            resolve(new File([blob], file.name.replace(/\.[^.]+$/, '.webp'), { type: 'image/webp' }));
+            return;
+          }
+          canvas.toBlob(b2 => {
+            if (!b2) reject(new Error('No se pudo procesar la imagen'));
+            else resolve(new File([b2], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' }));
+          }, 'image/jpeg', 0.8);
+        }, 'image/webp', 0.8);
       };
       img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('No se pudo cargar la imagen')); };
       img.src = url;
     });
   }
 
-  async function poSubirImagen(file, path) {
+  async function poSubirImagen(file, path, size = 600) {
     // Encuadrar antes de subir (excepto logo que puede ser rectangular)
     let fileToUpload = file;
     if (!path.includes('/logo.')) {
-      try { fileToUpload = await poEncuadrarImagen(file, 600); } catch(e) { /* si falla, sube original */ }
+      try { fileToUpload = await poEncuadrarImagen(file, size); } catch(e) { /* si falla, sube original */ }
     }
-    const H2 = {'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': fileToUpload.type, 'Cache-Control': '3600', 'x-upsert': 'true'};
-    // Ajustar extensión a .jpg si fue procesada
-    const finalPath = fileToUpload !== file ? path.replace(/\.[^.]+$/, '.jpg') : path;
+    // Caché de 1 año: cada subida usa un nombre nuevo, así un cambio de foto se ve al instante
+    const H2 = {'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': fileToUpload.type, 'Cache-Control': '31536000', 'x-upsert': 'true'};
+    const extFinal = fileToUpload.type === 'image/webp' ? 'webp' : (fileToUpload !== file ? 'jpg' : (path.split('.').pop() || 'jpg'));
+    const finalPath = path.replace(/\.[^.\/]+$/, '') + '_' + Date.now() + '.' + extFinal;
     const r = await fetch(`${SUPABASE_URL}/storage/v1/object/tienda-fotos/${finalPath}`, {method: 'POST', headers: H2, body: fileToUpload});
     if (!r.ok) { const t = await r.text(); throw new Error(t); }
     return `${SUPABASE_URL}/storage/v1/object/public/tienda-fotos/${finalPath}`;
@@ -21755,13 +21767,54 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
     try{
       toast('Subiendo foto...','success');
       const ext=file.name.split('.').pop();
-      const url=await poSubirImagen(file,'empresa_'+empresaActual+'/prod_'+prodId+'.'+ext);
+      const url=await poSubirImagen(file,'empresa_'+empresaActual+'/prod_'+prodId+'.'+ext,480);
       const H2={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json','Prefer':'return=minimal'};
       await fetch(`${SUPABASE_URL}/rest/v1/productos?id=eq.${prodId}`,{method:'PATCH',headers:H2,body:JSON.stringify({foto_url:url})});
       toast('Foto guardada','success');
       poCargarFotosProductos();
     }catch(e){toast('Error al subir la foto');}
   }
+
+  // Re-procesa las fotos ya subidas a 480 px WebP (una sola vez; saltea las ya optimizadas)
+  async function poOptimizarFotosExistentes(){
+    const btn=document.getElementById('po-optimizar-fotos-btn');
+    const msg=document.getElementById('po-optimizar-fotos-msg');
+    if(!confirm('¿Optimizar todas las fotos de productos? Las fotos se ven igual pero pesan mucho menos.'))return;
+    if(btn)btn.disabled=true;
+    const H2={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+    const Hj={...H2,'Content-Type':'application/json','Prefer':'return=minimal'};
+    let ok=0,saltadas=0,errores=0,antes=0,despues=0;
+    try{
+      const prods=await fetch(`${SUPABASE_URL}/rest/v1/productos?empresa_id=eq.${empresaActual}&foto_url=not.is.null&select=id,nombre,foto_url`,{headers:H2}).then(r=>r.json());
+      for(let i=0;i<prods.length;i++){
+        const p=prods[i];
+        if(msg)msg.textContent=`Procesando ${i+1} de ${prods.length}: ${p.nombre}...`;
+        if(/\.webp(\?|$)/i.test(p.foto_url)){saltadas++;continue;}
+        try{
+          const r=await fetch(p.foto_url,{cache:'no-store'});
+          if(!r.ok)throw new Error('HTTP '+r.status);
+          const blob=await r.blob();
+          antes+=blob.size;
+          const file=new File([blob],'prod_'+p.id+'.jpg',{type:blob.type||'image/jpeg'});
+          const nuevo=await poEncuadrarImagen(file,480);
+          despues+=nuevo.size;
+          const url=await poSubirImagen(nuevo,'empresa_'+empresaActual+'/prod_'+p.id+'.webp',480);
+          const pr=await fetch(`${SUPABASE_URL}/rest/v1/productos?id=eq.${p.id}`,{method:'PATCH',headers:Hj,body:JSON.stringify({foto_url:url})});
+          if(!pr.ok)throw new Error('PATCH '+pr.status);
+          ok++;
+        }catch(e){errores++;console.warn('Optimizar foto',p.nombre,e);}
+      }
+      const kb=n=>Math.round(n/1024);
+      const txt=`Listo: ${ok} optimizadas${saltadas?`, ${saltadas} ya estaban`:''}${errores?`, ${errores} con error`:''}.`+(ok?` De ${kb(antes)} KB a ${kb(despues)} KB.`:'');
+      if(msg)msg.textContent=txt;
+      toast(txt,errores?undefined:'success');
+      poCargarFotosProductos();
+    }catch(e){
+      if(msg)msg.textContent='Error al optimizar: '+e.message;
+      toast('Error al optimizar las fotos');
+    }finally{ if(btn)btn.disabled=false; }
+  }
+  window.poOptimizarFotosExistentes=poOptimizarFotosExistentes;
 
   async function poEliminarFotoProducto(prodId){
     if(!confirm('¿Eliminar la foto?'))return;
