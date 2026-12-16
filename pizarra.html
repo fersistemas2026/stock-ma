@@ -189,7 +189,8 @@
   const DIA_KEYS = ['lunes','martes','miercoles','jueves','viernes','sabado','domingo'];
   const SES_KEY = 'ma_pizarra_sesion';
   const SONIDO_KEY = 'pizarra_sonido';
-  const POLL_MS = 20000;
+  const POLL_MS = 60000;          // (Ahorro Egress dic-2026) 1 min con la ventana visible
+  const POLL_OCULTO_MS = 180000;   // 3 min con la ventana oculta/minimizada
   const TIPOS = { necesito:{cls:'t-nec',label:'Necesito'}, tengo:{cls:'t-ten',label:'Tengo'}, aviso:{cls:'t-avi',label:'Aviso'}, stock:{cls:'t-stk',label:'Stock'} };
   const ESTADOS = { nueva:'Nueva', vista:'Vista', en_camino:'En camino', resuelta:'Resuelta', recibida:'Recibida' };
   const ABIERTOS = ['nueva','vista','en_camino'];
@@ -548,7 +549,7 @@
     chequearSesion();
     if (modalAbierto || arrastrando) return;
     if (document.hidden) {
-      if (Date.now() - _ultPollOculto < 60000) return;
+      if (Date.now() - _ultPollOculto < POLL_OCULTO_MS) return;
       _ultPollOculto = Date.now();
     }
     try {
@@ -904,13 +905,81 @@
     }
   }
 
+  // ── Traer notas: SOLO LO QUE CAMBIÓ (ahorro Egress dic-2026) ──
+  // Carga completa al abrir y cada 30 min. En cada vuelta pide solo las notas con
+  // updated_at posterior a la última vista. Cada 5 min pide solo los ids, para
+  // detectar notas borradas o que dejaron de corresponder.
+  // Si la columna updated_at no existe, vuelve a la carga completa de siempre.
+  const PE_FULL_MS = 30 * 60000, PE_IDS_MS = 5 * 60000;
+  const _peCache = {};
+  function _peMaxTs(arr, prev) {
+    let m = prev || null;
+    arr.forEach(n => { if (n.updated_at && (!m || parseTs(n.updated_at) > parseTs(m))) m = n.updated_at; });
+    return m;
+  }
+  async function _peEnvios(ids) {
+    if (!ids.length) return [];
+    return await sbApi(`pedidos?empresa_id=eq.${empresaActual}&nota_id=in.(${ids.join(',')})&select=*`) || [];
+  }
+  function _peOrdenar(arr, orden) {
+    return arr.sort((a, b) => { const d = (parseTs(a.created_at) || 0) - (parseTs(b.created_at) || 0); return orden === 'desc' ? -d : d; });
+  }
+  // filtroPdv: '' o '&pdv_id=eq.X' · filtroVista: el resto del filtro (estado/7 días/archivado) · cumple(n): mismo filtro en JS
+  async function peTraerNotas(key, filtroPdv, filtroVista, orden, cumple, forzar) {
+    const c = _peCache[key] || (_peCache[key] = { notas: [], envios: {}, cursor: null, ultFull: 0, ultIds: 0, deltaOk: true });
+    const ahora = Date.now();
+    const completa = forzar || !c.deltaOk || !c.cursor || ahora - c.ultFull >= PE_FULL_MS;
+    if (!completa) {
+      try {
+        const cambios = await sbApi(`pedidos_envio?empresa_id=eq.${empresaActual}${filtroPdv}&updated_at=gt.${encodeURIComponent(c.cursor)}&order=updated_at.asc&select=*`) || [];
+        if (cambios.length) {
+          const mapa = new Map(c.notas.map(n => [String(n.id), n]));
+          const vigentes = [];
+          cambios.forEach(n => {
+            if (cumple(n)) { mapa.set(String(n.id), n); vigentes.push(n.id); }
+            else { mapa.delete(String(n.id)); delete c.envios[n.id]; }
+          });
+          if (vigentes.length) {
+            const env = await _peEnvios(vigentes);
+            vigentes.forEach(id => delete c.envios[id]);
+            env.forEach(e => (c.envios[e.nota_id] = c.envios[e.nota_id] || []).push(e));
+          }
+          c.notas = _peOrdenar([...mapa.values()], orden);
+          c.cursor = _peMaxTs(cambios, c.cursor);
+        }
+        if (ahora - c.ultIds >= PE_IDS_MS) {
+          const ids = await sbApi(`pedidos_envio?empresa_id=eq.${empresaActual}${filtroPdv}${filtroVista}&select=id`) || [];
+          c.ultIds = ahora;
+          const set = new Set(ids.map(x => String(x.id)));
+          const conocidos = new Set(c.notas.map(n => String(n.id)));
+          if ([...set].some(id => !conocidos.has(id))) return peTraerNotas(key, filtroPdv, filtroVista, orden, cumple, true);
+          c.notas = c.notas.filter(n => set.has(String(n.id)));
+        }
+        return c;
+      } catch (e) {
+        console.warn('[pizarra] consulta de cambios falló, carga completa', e);
+      }
+    }
+    const notas = await sbApi(`pedidos_envio?empresa_id=eq.${empresaActual}${filtroPdv}${filtroVista}&order=created_at.${orden}&select=*`) || [];
+    const env = await _peEnvios(notas.map(n => n.id));
+    c.notas = notas; c.envios = {};
+    env.forEach(e => (c.envios[e.nota_id] = c.envios[e.nota_id] || []).push(e));
+    if (notas.length) c.deltaOk = notas.some(n => n.updated_at !== undefined);
+    c.cursor = c.deltaOk ? _peMaxTs(notas, null) : null;
+    c.ultFull = c.ultIds = ahora;
+    return c;
+  }
+  function _peReciente(n) { return ABIERTOS.includes(n.estado) || (parseTs(n.created_at) || 0) >= Date.now() - 7 * 86400000; }
+
   // ── Mis notas (sucursal) ──
   async function cargarMisNotas() {
     const cont = document.getElementById('misnotas'); if (!cont || !pdvActual) return;
-    const notas = await sbApi(`pedidos_envio?empresa_id=eq.${empresaActual}&pdv_id=eq.${pdvActual}&or=(estado.in.(nueva,vista,en_camino),created_at.gte.${hace7dias()})&order=created_at.desc&select=*`) || [];
-    const ids = notas.map(n => n.id);
-    const envios = ids.length ? (await sbApi(`pedidos?empresa_id=eq.${empresaActual}&nota_id=in.(${ids.join(',')})&select=*`) || []) : [];
-    const porNota = {}; envios.forEach(e => (porNota[e.nota_id] = porNota[e.nota_id] || []).push(e));
+    const pdvKey = String(pdvActual);
+    const cache = await peTraerNotas('suc_' + pdvKey, `&pdv_id=eq.${pdvActual}`,
+      `&or=(estado.in.(nueva,vista,en_camino),created_at.gte.${hace7dias()})`, 'desc',
+      n => String(n.pdv_id) === pdvKey && _peReciente(n));
+    const notas = cache.notas;
+    const porNota = cache.envios;
     if (!notas.length) { cont.innerHTML = '<div class="empty">Todavía no enviaste notas.</div>'; return; }
     const conNovedad = notas.filter(n => n.novedad_sucursal).map(n => n.id);
     cont.innerHTML = notas.map(n => {
@@ -987,10 +1056,11 @@
   //  CENTRAL
   // ══════════════════════════════════════════════════════════════════
   async function cargarDatosCentral() {
-    const notas = await sbApi(`pedidos_envio?empresa_id=eq.${empresaActual}&archivado=is.false&or=(estado.in.(nueva,vista,en_camino),created_at.gte.${hace7dias()})&order=created_at.asc&select=*`) || [];
-    const ids = notas.map(n => n.id);
-    const envios = ids.length ? (await sbApi(`pedidos?empresa_id=eq.${empresaActual}&nota_id=in.(${ids.join(',')})&select=*`) || []) : [];
-    cEnvios = {}; envios.forEach(e => (cEnvios[e.nota_id] = cEnvios[e.nota_id] || []).push(e));
+    const cache = await peTraerNotas('central', '',
+      `&archivado=is.false&or=(estado.in.(nueva,vista,en_camino),created_at.gte.${hace7dias()})`, 'asc',
+      n => n.archivado === false && _peReciente(n));
+    const notas = cache.notas;
+    cEnvios = cache.envios;
     cNotas = notas;
     // Aviso de notas nuevas (no en la primera carga)
     const idsSet = new Set(notas.map(n => String(n.id)));

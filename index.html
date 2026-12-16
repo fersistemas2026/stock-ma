@@ -2420,11 +2420,11 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
   const DIA_KEYS = ['lunes','martes','miercoles','jueves','viernes','sabado','domingo'];
 
   // (Ahorro Egress dic-2026) Igual que setInterval, pero con la ventana oculta
-  // o minimizada ejecuta como máximo una vez por minuto.
+  // o minimizada ejecuta como máximo una vez cada 3 minutos.
   function intervaloAhorro(fn, ms) {
     let ultima = 0;
     return setInterval(() => {
-      if (document.hidden && Date.now() - ultima < 60000) return;
+      if (document.hidden && Date.now() - ultima < 180000) return;
       ultima = Date.now();
       fn();
     }, ms);
@@ -2690,7 +2690,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
       _sesionId = pdvId;
       // Actualizar MapChat con pdv nombre
       try { mcCargarPdvMap(); } catch(e) {}
-      // Ping cada 60s para mantener sesión activa
+      // Ping cada 2 min para mantener sesión activa (se considera activa 5 min; ahorro Egress dic-2026)
       if (_sesionPingInterval) clearInterval(_sesionPingInterval);
       _sesionPingInterval = setInterval(async () => {
         try {
@@ -2699,7 +2699,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
             body: JSON.stringify({ last_ping: new Date().toISOString() })
           });
         } catch(e) {}
-      }, 60000);
+      }, 120000);
     } catch(e) { console.warn('Error registrando sesión:', e); }
   }
 
@@ -2824,7 +2824,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
           });
         }
       } catch(e) {}
-    }, 20000); // cada 20 segundos
+    }, 60000); // cada 1 minuto (ahorro Egress dic-2026)
     // Primera verificación a los 5s
     setTimeout(async () => {
       if (!currentUser || currentUser.role !== 'admin') return;
@@ -3142,7 +3142,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
     _pizarraUltimo = null;
     if (_pizarraInterval) clearInterval(_pizarraInterval);
     pizarraContar();
-    _pizarraInterval = intervaloAhorro(() => pizarraContar(), 20000);
+    _pizarraInterval = intervaloAhorro(() => pizarraContar(), 60000); // 1 min (ahorro Egress dic-2026)
     // Cambios hechos desde la ventana de la pizarra: actualizar el numerito sin sonar
     if (!_pizarraBC && 'BroadcastChannel' in window) {
       _pizarraBC = new BroadcastChannel('pizarra_ma');
@@ -11336,7 +11336,7 @@ email3@ejemplo.com" style="width:100%;background:var(--surface2);border:1px soli
       if (document.getElementById('neg-monitor')?.style.display === 'none') return; // salió del Monitor: se corta
       if (!document.hidden) { try { await loadMonitor(true); } catch(e) {} }
       monitorProgramar();
-    }, 10000);
+    }, 30000); // 30s (ahorro Egress dic-2026)
   }
 
   // ── Datos del Monitor con caché incremental (ahorro Egress dic-2026) ──
@@ -13401,12 +13401,12 @@ ${items.map(it=>`<div class="item"><span>${it.cantidad}x ${it.prod_nombre||''} $
   }
 
   // ── Ritmo del chequeo de mensajes (ahorro Egress dic-2026) ──
-  // Conversación abierta: 3s (para "escribiendo..." y respuestas rápidas)
-  // Ventana visible: 15s · Ventana oculta/minimizada: 60s
+  // Conversación abierta: 5s (para "escribiendo..." y respuestas rápidas)
+  // Ventana visible: 1 min · Ventana oculta/minimizada: 3 min
   function mcIntervaloPoll() {
-    if (document.hidden) return 60000;
-    if (_mcPanelAbierto && _mcChatActual) return 3000;
-    return 15000;
+    if (document.hidden) return 180000;
+    if (_mcPanelAbierto && _mcChatActual) return 5000;
+    return 60000;
   }
   function mcProgramarPoll(ms) {
     if (_mcPollTimer) clearTimeout(_mcPollTimer);
@@ -22112,11 +22112,11 @@ ${items.map(it => `<div class="item"><span>${it.cantidad}x ${it.prod_nombre} ${i
   }
 
   // ── Ritmo del chequeo de pedidos online (ahorro Egress dic-2026) ──
-  // Cada 20s (60s con la ventana oculta) se pregunta SOLO si hay pedidos nuevos (ids).
+  // Cada 1 min (3 min con la ventana oculta) se pregunta SOLO si hay pedidos nuevos (ids).
   // La lista completa se recarga: al llegar uno nuevo, con el panel abierto,
-  // o cada 2 minutos como máximo (para ver cambios de estado hechos desde otra PC).
+  // o cada 10 minutos como máximo (para ver cambios de estado hechos desde otra PC).
   let _poOpUltimaCarga=0;
-  const PO_OP_RECARGA_MS=120000;
+  const PO_OP_RECARGA_MS=600000;
   function poOpPanelAbierto(){
     const m=document.getElementById('modal-pedidos-op');
     return !!m && m.style.display!=='none' && !document.hidden;
@@ -22156,7 +22156,7 @@ ${items.map(it => `<div class="item"><span>${it.cantidad}x ${it.prod_nombre} ${i
     _poOpInterval=setTimeout(async()=>{
       await poOpChequear();
       poOpStartPolling();
-    }, ms ?? (document.hidden?60000:20000));
+    }, ms ?? (document.hidden?180000:60000));
   }
 
   function poOpAbrirModal(){
@@ -22282,7 +22282,7 @@ ${items.map(it => `<div class="item"><span>${it.cantidad}x ${it.prod_nombre} ${i
           _cancelIdsConocidos = recientes.map(c => c.id);
         }
       } catch(e) {}
-    }, 30000); // cada 30 segundos
+    }, 60000); // cada 1 minuto (ahorro Egress dic-2026)
   }
 
   // Iniciar polling de cancelaciones cuando el admin está logueado
@@ -23114,7 +23114,7 @@ ${items.map(it => `<div class="item"><span>${it.cantidad}x ${it.prod_nombre} ${i
           });
         }
       } catch(e) {}
-    }, 30000);
+    }, 60000); // cada 1 minuto (ahorro Egress dic-2026)
   }
 
   // Inicializar fecha en panel auditoría
